@@ -1779,6 +1779,51 @@ class HeaderCheckTests(unittest.TestCase):
         text = summarize("C", ["HSTS", "CSP"])
         self.assertIn("HSTS", text)
 
+    def test_f_grade_summary_never_contradicts_the_controls_in_place(self):
+        """Tool 02 (fifth class, closing pass): the F sentence said "treat the
+        site as exposed" while the very next clause listed live controls, so
+        the analyst was told to believe two opposite things."""
+        from security_headers import check_hsts, summarize as summarize_headers
+
+        hsts = check_hsts("max-age=31536000; includeSubDomains", "https")
+        self.assertEqual(hsts.status, "ok")
+        with_controls = summarize_headers("F", ["CSP"], [hsts])
+        self.assertIn("Still in place: Strict-Transport-Security", with_controls)
+        self.assertNotIn("treat the site as exposed", with_controls)
+        self.assertIn("Fix the missing headers", with_controls)
+
+        # Nothing passing: the stronger sentence is accurate and stays.
+        bare = summarize_headers("F", ["CSP"], [])
+        self.assertIn("treat the site as exposed", bare)
+
+    def test_js_summary_matches_the_python_wording(self):
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        script = (
+            "const document = { documentElement: { classList: { add() {} } } };\n"
+            "const window = { __cbEngine: {}, location: { origin: 'https://e.test', pathname: '/' }, addEventListener() {} };\n"
+            + (ROOT / "js" / "app.js").read_text(encoding="utf-8")
+            + "\nconst withControls = gradeHeadersFromMap('https://e.com', 200, 'https://e.com', "
+            "{'strict-transport-security': 'max-age=31536000; includeSubDomains'});\n"
+            "const bare = gradeHeadersFromMap('https://e.com', 200, 'https://e.com', {});\n"
+            "console.log(JSON.stringify({ withControls: withControls.summary, bare: bare.summary }));\n"
+        )
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as handle:
+            handle.write(script)
+            path = handle.name
+        try:
+            proc = subprocess.run([node, path], cwd=str(ROOT), capture_output=True, text=True, timeout=60)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertNotIn("treat the site as exposed", out["withControls"])
+        self.assertIn("Fix the missing headers", out["withControls"])
+        self.assertIn("treat the site as exposed", out["bare"])
+
 
 class CookieTests(unittest.TestCase):
     def test_substring_secure_is_not_a_flag(self):

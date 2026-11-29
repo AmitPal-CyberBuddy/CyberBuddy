@@ -222,7 +222,7 @@ header value it used; the raw header map is shown beside the findings.
 | 3.2 | The grade badge (`#grade`) was a bare letter with no accessible name: a screen-reader user heard "B" with no context, while the gauge beside it names itself. | Medium (a11y) | **Fixed** — `role="img"`, `aria-label="Grade B, 85 out of 100"`, and an explicit "no grade" label for unreachable targets |
 | 3.3 | The controller assigns `.grade.unknown` for an unreachable target but **no such rule existed in the stylesheet**, so that badge rendered with no colour or border (the base `.grade` has only a 1px transparent-ish border and inherits ink). | Low (visual) | **Fixed** |
 | 3.4 | Nothing told the analyst a scan was in flight once a report was on screen: the old numbers stayed fully interactive and screenshot-able while the new scan ran. | Medium (UX/honesty) | **Fixed** — `aria-busy`, dimmed + `pointer-events: none`, "· refreshing" in the heading, released on every exit path, and forced back to full strength in print |
-| 3.5 | Score arithmetic is a plain deduction sum, so `score` can reach 0 while several independent controls are fine; the summary text ("Critical posture. Key protections are absent") then overstates. | Low (wording) | **Recommendation** — changing the summary wording is a copy decision across guides/methodology; not changed |
+| 3.5 | Score arithmetic is a plain deduction sum, so `score` can reach 0 while several independent controls are fine; the summary text ("Critical posture. Key protections are absent") then overstates. | Low (wording) | **Fixed in the closing pass** — the F sentence now has two forms: with live controls it reads "Critical gaps — most protections are absent. Fix the missing headers before exposing this app to untrusted input. … Still in place: …", and only a result with nothing passing keeps "treat the site as exposed". Python and JS wording pinned character-for-character by `HeaderCheckTests`. |
 
 ### Phase 4 — visual / responsive / accessibility
 
@@ -356,7 +356,20 @@ negative finding on top of an admission that nothing was found. It now reads
 a real `risk: "low"`. The hub suite chip likewise printed `Headers · UNKNOWN ·
 0/100`; a score is now shown only beside a real grade.
 
-**Tests.** `HeadersUngradedResultTests` (12 cases, 544 → 556 tests) covers the
+**2.6 The F-grade summary contradicted itself.**
+`summarize()` said "Critical posture. Key protections are absent — treat the
+site as exposed until fixed." and then, in the same paragraph, "Still in place:
+Strict-Transport-Security." An analyst is told to believe both. That sentence
+now has two forms: with live controls it reads "Critical gaps — most
+protections are absent. Fix the missing headers before exposing this app to
+untrusted input."; only a result with nothing passing keeps the stronger
+"treat the site as exposed". Both ports carry the same text, and
+`HeaderCheckTests.test_f_grade_summary_never_contradicts_the_controls_in_place`
+plus `test_js_summary_matches_the_python_wording` pin it. (This was row 3.5 of
+the original Tool 02 table, deferred then as a copy decision; the closing pass
+settled it.)
+
+**Tests.** `HeadersUngradedResultTests` (12 cases, 544 → 558 tests) covers the
 engine's ungraded paths plus the human print, a real graded F, the hosted
 payload shape, the `measured` flag, transport-vs-HTTP-error wording, CSP
 export titling across the headers, CSP and DNS grader shapes,
@@ -365,7 +378,7 @@ evidence-card wording for an unknown outcome, and the suite chip's score.
 `node /tmp/dom-headers.js` → 14/14, `node /tmp/dom-csp.js` → 8/8 (both drive
 the real pages under jsdom).
 
-Verified: `python3 -m unittest test_engines -q` → **556 tests OK**;
+Verified: `python3 -m unittest test_engines -q` → **558 tests OK**;
 `python3 tools/verify.py` → PASS.
 
 ---
@@ -1145,7 +1158,7 @@ Verified: `python3 tools/verify.py` → **PASS**, 544 tests.
 
 ## Closing summary
 
-All seven tools in catalogue order are done. 514 → 556 tests, `verify.py`
+All seven tools in catalogue order are done. 514 → 558 tests, `verify.py`
 PASS at every step, each tool's browser controller additionally exercised under
 jsdom (Clickjacking/Headers/CSP/CORS/DNS/CSRF/JWT harnesses in `/tmp`, not
 committed). The defects fell into four recurring classes, which is the part

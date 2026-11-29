@@ -3361,7 +3361,13 @@ function summarizeHeaders(grade, missing, checks) {
   const held = passing.length
     ? " Still in place: " + passing.slice(0, 4).join(", ") + (passing.length > 4 ? "…" : "") + "."
     : "";
-  return "Critical posture. Key protections are absent — treat the site as exposed until fixed." + extra + held;
+  // "treat the site as exposed" contradicts the sentence that follows it when
+  // controls are still live: an analyst reading "HSTS is still in place" and
+  // "treat the site as exposed" has to choose which one to believe.
+  const verdict = passing.length
+    ? "Critical gaps — most protections are absent. Fix the missing headers before exposing this app to untrusted input."
+    : "Critical posture. Key protections are absent — treat the site as exposed until fixed.";
+  return verdict + extra + held;
 }
 
 function interestingHeaders(headers) {
