@@ -167,7 +167,8 @@
       <div class="poc-grid poc-stack">
         <article class="card inset-card poc-frame-card">
           <h3 class="card-title">Live frame test · visual confirmation <span id="liveFrameUrl" class="inline-url"></span></h3>
-          <p class="note">A rendered UI confirms the page is frameable in this browser. A blank pane indicates framing is blocked by <code>X-Frame-Options</code> or CSP <code>frame-ancestors</code>.</p>
+          <p class="note">A rendered UI confirms the page is frameable in this browser. A blank pane <em>usually</em> means framing is blocked by <code>X-Frame-Options</code> or CSP <code>frame-ancestors</code>, but frame-busting scripts and third-party-cookie requirements also render blank — confirm manually before calling it blocked.</p>
+          <p class="note">A printed PDF often shows this frame empty: browsers do not always render cross-origin frames when printing. The header grade above is still the measured result.</p>
           <div class="stage-toolbar" role="group" aria-label="Frame viewport width">
             <span class="stage-toolbar-label" id="frameSizeLabel">Frame viewport</span>
             <button type="button" class="chip-btn" data-frame-width="100%" aria-pressed="true">Fill</button>

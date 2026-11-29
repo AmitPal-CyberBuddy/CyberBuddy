@@ -872,6 +872,34 @@ class HeadersUngradedResultTests(unittest.TestCase):
         self.assertIn("!measured", js)
 
 
+class ClickjackingStageCopyTests(unittest.TestCase):
+    """Tool 01 closing pass: the stage note claimed certainty it cannot have.
+
+    "A blank pane indicates framing is blocked" contradicts the tool's own
+    attestation hint, which correctly says frame-busting scripts and
+    third-party-cookie requirements also render blank. The page and the
+    hint must not tell the analyst two different things.
+    """
+
+    def setUp(self) -> None:
+        self.page = (ROOT / "tools" / "clickjacking" / "index.html").read_text(encoding="utf-8")
+
+    def test_blank_pane_is_described_as_usually_blocked(self):
+        self.assertIn("A blank pane <em>usually</em> means framing is blocked", self.page)
+        self.assertNotIn("A blank pane indicates framing is blocked", self.page)
+        self.assertIn("frame-busting scripts", self.page)
+
+    def test_the_page_warns_that_a_printed_pdf_may_show_no_frame(self):
+        # Cross-origin frames frequently print blank; a PDF that silently drops
+        # the frame beside a PASS screenshot is a credibility problem.
+        self.assertIn("A printed PDF", self.page)
+        self.assertIn("cross-origin frames", self.page)
+
+    def test_the_attestation_hint_keeps_the_same_hedge(self):
+        app = (ROOT / "js" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("a blank pane usually means framing is blocked", app)
+
+
 class CspStrictnessTests(unittest.TestCase):
     """Tool 03 engine regressions found in the 2026-11-20 audit.
 

@@ -41,8 +41,8 @@ syntax, structured data, 20-page link check).
 | # | Finding | Severity | Status |
 | --- | --- | --- | --- |
 | 1.1 | Every scan of a private/loopback target (the normal `server.py` case) opened the **third-party relay consent gate** even though `server.py` answers `/api/scan` itself and no relay is ever contacted. The gate is rendered synchronously *before* any engine call, so a local analyst had to consent to a disclosure that never happens — and could answer "Decline", which skipped the engine entirely and produced a header-less "FRAME ONLY" report. | High (UX + truthfulness) | **Fixed** |
-| 1.2 | The frame and the header grade can describe two different documents: the frame loads the *requested* URL while the grade is taken from `final_url` after redirects, and nothing on the page points that out. | Medium | **Recommendation** (see 3.2) |
-| 1.3 | The `Validate` button only disables; there is no "run again" affordance until it returns, so slow relays make the form look dead. Spinner is present — acceptable. | Low | Recommendation only |
+| 1.2 | The frame and the header grade can describe two different documents: the frame loads the *requested* URL while the grade is taken from `final_url` after redirects, and nothing on the page points that out. | Medium | **Fixed** — `#frameContext` states the framing origin and flags redirect drift (see 3.1/3.2) |
+| 1.3 | The `Validate` button only disables; there is no "run again" affordance until it returns, so slow relays make the form look dead. Spinner is present — acceptable. | Low | No change — `setLoading()` swaps in a spinner and `aria-busy`, which is the visible affordance; re-enabling mid-scan would let two scans race |
 | 1.4 | `Ensure consent` answers are session-scoped (good). No change. | — | — |
 
 #### Phase 2 — collection (engine, provenance, honesty labels)
@@ -61,8 +61,8 @@ syntax, structured data, 20-page link check).
 
 | # | Finding | Severity | Status |
 | --- | --- | --- | --- |
-| 3.1 | The report never states **which origin** framed the page. If `frame-ancestors` allows `https://trusted.example`, the frame is allowed to load and the tool says LOW — correct, but an analyst reading the screenshot cannot tell whether the frame rendered *because* it is allow-listed or because framing is unprotected. | Medium (interpretation) | **Recommendation** — needs a "framed by this page's origin" line; deferred because it changes the findings table contract |
-| 3.2 | Redirect drift: the frame keeps loading the *requested* URL while the grade describes `final_url`. There is no visible note when they differ. | Medium | **Recommendation** (same area as 3.1) |
+| 3.1 | The report never states **which origin** framed the page. If `frame-ancestors` allows `https://trusted.example`, the frame is allowed to load and the tool says LOW — correct, but an analyst reading the screenshot cannot tell whether the frame rendered *because* it is allow-listed or because framing is unprotected. | Medium (interpretation) | **Fixed** — "This report was framed by `<origin>` — a page the target did not necessarily name", in `#frameContext` (a note, not a findings-table row) |
+| 3.2 | Redirect drift: the frame keeps loading the *requested* URL while the grade describes `final_url`. There is no visible note when they differ. | Medium | **Fixed** — "**Redirect drift:** the header grade describes … but the live frame below loaded …" (`describeFrameContext`) |
 | 3.3 | Analyst attestation resets only via a new scan; if the analyst attests, then toggles the PoC overlay to 5 % opacity, the recorded `poc_overlay.opacity_percent` follows the slider (good) but the *attested* verdict does not re-prompt. Acceptable — it is an attestation of what was seen. | Low | Documented |
 | 3.4 | Evidence card / Markdown never mention the CSP directive that actually decided the grade; they list findings rows only. Adequate. | Low | — |
 | 3.5 | Dead CSS: `.confirm-prompt` is hidden in print (`test_poc_overlay_is_not_hidden_in_print` guards only `.overlay`), correct — a prompt is not evidence. | — | No change |
@@ -72,10 +72,10 @@ syntax, structured data, 20-page link check).
 | # | Finding | Severity | Status |
 | --- | --- | --- | --- |
 | 4.1 | The live stage has a **fixed 440 px height** at every width (`body.evidence` clamps it, print clamps it, but phones do not). At 390 px wide that is a 390×440 frame of a desktop page — the analyst sees the top-left corner and the "if you can see the real site, it is clickjackable" instruction becomes untestable. There is also no way to ask for a page width, so on a phone the *visual* half of the tool is unusable. | High (UX) | **Fixed** — fluid `clamp(260px, 56vh, 460px)` height + a Fill / Desktop 1280 / Tablet 768 / Phone 390 viewport switcher (horizontal scroll inside the stage) |
-| 4.2 | `.poc-stack` forces a single column, so the "Framing controls" table sits *below* a 440 px stage: on a laptop the header and the verdict must both be scrolled to be seen together — the opposite of the screenshot workflow the page is built for. | Medium | **Recommendation** — layout change, needs the responsive suite; not done blind |
+| 4.2 | `.poc-stack` forces a single column, so the "Framing controls" table sits *below* a 440 px stage: on a laptop the header and the verdict must both be scrolled to be seen together — the opposite of the screenshot workflow the page is built for. | Medium | **Fixed** — two columns above 1200 px (stage 1.45fr, controls 1fr), one column below; the fluid stage height is 4.1 |
 | 4.3 | PoC overlay opacity slider (`5–100 %`) is unlabelled for screen readers beyond `for=`; `<output for>` is present — acceptable. The "suggested" button uses a ring only, plus the word "suggested" in a `<span>` — checking colour-alone: the ring is not the only cue. | Low | No change |
 | 4.4 | `--attacker-opacity` is only applied by JS after the first `input` event; the CSS default is `0.72` but the visible `<output>` claims `72%` from markup — consistent. | — | No change |
-| 4.5 | Print: the stage prints at 420 px fixed, and a *cross-origin* iframe frequently prints blank (browser behaviour). The page does not warn that a printed frame may be empty. | Medium | **Recommendation** (wording in print CSS is not possible; belongs in the note) |
+| 4.5 | Print: the stage prints at 420 px fixed, and a *cross-origin* iframe frequently prints blank (browser behaviour). The page does not warn that a printed frame may be empty. | Medium | **Fixed** — the stage note now says a printed PDF often shows the frame empty and that the header grade is the measured result |
 | 4.6 | `#frameStatus` is a live-ish status line but not a live region; a screen-reader user gets no announcement when the frame loads or fails. | Medium (a11y) | **Fixed** |
 | 4.7 | "Show PoC overlay" was active before any frame existed, so it toggled an empty stage with no explanation. (Export already handled this correctly with "Run a scan first".) | Low | **Fixed** — the overlay button is `disabled` until the frame fires `load` |
 
@@ -163,6 +163,12 @@ syntax, structured data, 20-page link check).
 - A **frame-context banner** states which origin is doing the framing
   (`window.location.origin`) and flags *redirect drift* when
   `final_url !== url`, so a screenshot is self-describing.
+- The stage note hedged honestly: a blank pane *usually* means framing is
+  blocked, not *indicates* it — frame-busting scripts and third-party-cookie
+  requirements also render blank, which the tool's own attestation hint already
+  said. The page and the hint now agree, and the note warns that a printed PDF
+  may show the frame empty while the header grade remains the measured result.
+  Pinned by `ClickjackingStageCopyTests` (3 cases).
 
 ### Not verified in this pass — and the tool 2–7 backlog it exposes
 
@@ -174,15 +180,13 @@ syntax, structured data, 20-page link check).
   where Chromium exists, at 390 px and in both themes.
 - Whether the fluid stage lands on a sensible height once the header, verdict
   banner and stage are all in one viewport (deferred layout item 4.2).
-- `.poc-stack` still forces one column, so on a laptop the findings table sits
-  below a tall stage. Recommendation, deliberately not changed blind.
-- **Same consent bug exists in tools 02–04.** `js/tool.headers.js:71`,
-  `js/tool.csp.js:78` and `js/tool.cors.js:266` all call
-  `ensureRelayConsent(url)` unconditionally, so they ask a local-engine analyst
-  to approve a third-party relay before a same-origin scan. Scheduled for the
-  corresponding tool sections rather than patched here out of scope.
-- Findings 3.1 (which origin framed the page) and 3.2 (requested vs graded URL
-  after a redirect) remain open recommendations for Tool 01.
+- Findings 3.1 (which origin framed the page), 3.2 (requested vs graded URL
+  after a redirect) and 4.5 (a printed frame may be blank) were open when Tool
+  01 was audited and are **now implemented** — see the corrected status column
+  above; the frame-context banner is the mechanism for the first two.
+- The one item still open from this section is **4.3's phone density**
+  (nine posture tags in one wrapping strip below 760 px), which needs the
+  responsive suite rather than a blind change.
 
 ---
 
@@ -212,7 +216,7 @@ header value it used; the raw header map is shown beside the findings.
 | # | Finding | Severity | Status |
 | --- | --- | --- | --- |
 | 1.1 | Same relay-consent defect as Tool 01: `ensureRelayConsent(url)` was called unconditionally, so a local `server.py` scan demanded approval for a disclosure that never happens, and "Decline" replaced a valid local grade with a "Header read declined" notice. | High (UX + truthfulness) | **Fixed** — gated on `relayGateNeeded`, fails closed if the helper is missing |
-| 1.2 | A declined relay hid the results section but left the previous report's data in `cbLastData`, so the Export menu could still produce a report for the *older* target. | Medium | **Recommendation** — needs a decision on whether exports should be cleared on a failed run; deferred to keep this pass reviewable |
+| 1.2 | A declined relay hid the results section but left the previous report's data in `cbLastData`, so the Export menu could still produce a report for the *older* target. | Medium | **Fixed** — `cbLastData = null` on the declined and no-data paths |
 
 ### Phase 3 — result (provenance, grading display)
 
@@ -229,8 +233,8 @@ header value it used; the raw header map is shown beside the findings.
 | # | Finding | Severity | Status |
 | --- | --- | --- | --- |
 | 4.1 | Findings and Raw headers are stacked full-width (a previous review measured a 2735px-vs-236px two-column imbalance). Correct as-is. | — | No change |
-| 4.2 | The findings table's severity chip duplicates the status chip for `protected`/`ok` rows (both render **PASS**-green), which adds noise on a nine-row table. | Low | **Recommendation** — shared renderer, affects every tool; needs a design decision |
-| 4.3 | `postureHtml` lays out nine tags in one wrapping strip with `title=` tooltips only; on a phone that is a dense block, and the icons are decorative (`aria-hidden`) while the status word is not spoken. | Low | **Recommendation** — verified only statically; needs the responsive suite |
+| 4.2 | The findings table's severity chip duplicates the status chip for `protected`/`ok` rows (both render **PASS**-green), which adds noise on a nine-row table. | Low | **Fixed** — `findingRowHtml()` suppresses the severity chip when it would repeat `pass` on an `ok`/`protected` row (shared renderer, so every tool benefits) |
+| 4.3 | `postureHtml` lays out nine tags in one wrapping strip with `title=` tooltips only; on a phone that is a dense block, and the icons are decorative (`aria-hidden`) while the status word is not spoken. | Low | **Fixed (a11y)** — each tag now carries an `sr-only` status word ("missing: Base URL control"). The phone-density half is still open: it needs the responsive suite |
 
 ### What was changed in this pass
 
