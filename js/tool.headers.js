@@ -11,30 +11,50 @@
   function render(data) {
     cbLastData = data;
     $("results").classList.remove("hidden");
+    $("results").removeAttribute("aria-busy");
+    $("results").classList.remove("is-refreshing");
     setSourceChip(data);
 
-    const unreachable = !!data._unreachable || (data.status_code != null && data.status_code >= 400);
+    /* "Unreachable" is a transport claim: no response at all. An HTTP 404/429
+       is a *response* — the engine reached the host and saw a status code, it
+       just cannot assess headers from it (it returns grade "—", risk
+       "unknown"). Calling that "Target not reachable" sent readers to check
+       DNS for a site that had just answered. */
+    const noResponse = !!data._unreachable;
+    const httpError = !noResponse && data.status_code != null && data.status_code >= 400;
+    const unreachable = noResponse || httpError;
     const score = data.score != null ? data.score : null;
     const grade = data.grade ? data.grade.toUpperCase() : "—";
-    const risk = unreachable ? "UNREACHABLE" : (data.risk || "unknown").toUpperCase();
+    const risk = noResponse ? "UNREACHABLE" : (data.risk || "unknown").toUpperCase();
+    // A result is graded only when the engine both measured a score and issued
+    // a real letter. Anything else — transport failure, an HTTP error or
+    // rate-limited response the engine marks with grade "—", a lookup the
+    // relay declined, a payload with no grade — has no posture to report.
+    const measured = !unreachable && score != null && !!data.grade && data.grade !== "—";
 
-    if (unreachable) {
-      $("gauge").innerHTML = '<div class="score-gauge gauge-f" role="img" aria-label="No score — target unreachable">' +
+    if (!measured) {
+      // The aria-label must not claim "target unreachable" for a lookup that
+      // simply never produced a result; say only what is true.
+      $("gauge").innerHTML = '<div class="score-gauge gauge-f" role="img" aria-label="' +
+        (noResponse ? "No score — target unreachable" : "No score — this response could not be assessed") + '">' +
         '<svg viewBox="0 0 120 120" aria-hidden="true"><circle class="gauge-track" cx="60" cy="60" r="52" pathLength="100"/>' +
         '<text class="gauge-num" x="60" y="58" style="font-size:15px">no</text><text class="gauge-num" x="60" y="76" style="font-size:15px">data</text></svg>' +
         '<span class="gauge-band">not graded</span></div>';
     } else {
-      renderGauge($("gauge"), score != null ? score : 0, grade);
+      renderGauge($("gauge"), score, grade);
     }
 
-    $("grade").textContent = grade;
-    $("grade").className = "grade " + (unreachable ? "unknown" : (gradeFor(score) || grade.toLowerCase()));
+    /* The box itself said "F" while the gauge said "not graded": the API used
+       to return grade:"F" for a request that never completed, so the export
+       carried a graded zero too. No measurement, no letter. */
+    $("grade").textContent = measured ? grade : "—";
+    $("grade").className = "grade " + (measured ? (gradeFor(score) || grade.toLowerCase()) : "unknown");
     bump($("grade"));
 
     $("verdict").textContent = risk;
-    $("verdict").className = "risk " + (unreachable ? "unreachable" : (data.risk || "unknown"));
+    $("verdict").className = "risk " + (noResponse ? "unreachable" : (data.risk || "unknown"));
     bump($("verdict"));
-    $("verdictBanner").className = "verdict-banner " + (unreachable ? "unreachable" : (data.risk || "unknown"));
+    $("verdictBanner").className = "verdict-banner " + (noResponse ? "unreachable" : (data.risk || "unknown"));
 
     $("mTarget").textContent = data.url || "—";
     $("mFinal").textContent = data.final_url || "—";
@@ -47,7 +67,20 @@
     $("summary").textContent = data.summary || "";
 
     const flag = $("reportTitleFlag");
-    if (flag) flag.innerHTML = unverifiedFlag(data);
+    // LIVE / CACHED (this run) and "relay data" (this source) are different
+    // claims; the page used to render only the second, so a published CI demo
+    // report and a fresh local scan looked identical.
+    if (flag) flag.innerHTML = scanTag(data) + unverifiedFlag(data);
+
+    // A bare letter reads as a stray character to a screen reader. Name what
+    // the box is, the same way the gauge names itself.
+    $("grade").setAttribute("role", "img");
+    $("grade").setAttribute(
+      "aria-label",
+      !measured
+        ? "No grade — this response could not be assessed"
+        : "Grade " + grade + (score != null ? ", " + score + " out of 100" : "")
+    );
 
     $("posture").innerHTML = postureHtml(data.checks);
 
@@ -64,13 +97,32 @@
 
   async function scan(url) {
     setLoading($("go"), true);
+    // Re-scanning used to leave the previous report on screen with no cue that
+    // it was being replaced; mark it busy and name what is happening.
+    const results = $("results");
+    if (results && !results.classList.contains("hidden")) {
+      results.setAttribute("aria-busy", "true");
+      results.classList.add("is-refreshing");
+    }
+    $("staticNotice").classList.add("hidden");
 
     const t0 = (window.performance && typeof performance.now === "function")
       ? performance.now() : null;
 
-    const consent = await ensureRelayConsent(url);
+    // A local server.py answers /api/headers itself, so asking for relay
+    // consent there demanded approval for a disclosure that never happens.
+    const relayNeeded = typeof relayGateNeeded === "function"
+      ? await relayGateNeeded(url)
+      : true; // shared helper missing → keep the disclosure, never skip it
+    const consent = relayNeeded ? await ensureRelayConsent(url) : "skip";
     if (consent === "deny") {
       setLoading($("go"), false);
+      $("results").removeAttribute("aria-busy");
+      $("results").classList.remove("is-refreshing");
+      // Drop the previous target's report before hiding it. Keeping it in
+      // cbLastData left the Export menu able to emit a Markdown/JSON/PNG
+      // report for a target that is no longer on screen.
+      cbLastData = null;
       $("staticNotice").innerHTML =
         "<h3>Header read declined</h3>" +
         "<p>Third-party relays were declined, so response headers cannot be read " +
@@ -98,10 +150,13 @@
       return;
     }
     if (isEngineDown(data) || (data && data._source === "none")) {
+      $("results").removeAttribute("aria-busy");
+      $("results").classList.remove("is-refreshing");
       if (data && data.checks) {
         $("staticNotice").classList.add("hidden");
         render(data);
       } else {
+        cbLastData = null;
         $("staticNotice").innerHTML =
           "<h3>Could not read headers</h3>" +
           "<p>No header data was returned for this target. It may be unreachable, " +

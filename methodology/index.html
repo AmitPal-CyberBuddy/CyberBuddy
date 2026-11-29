@@ -120,8 +120,11 @@
         Parses a pasted Burp request and rebuilds it as standalone HTML — forms
         for GET/POST, <code>fetch()</code> for JSON and non-form methods — each
         labelled <strong>READY</strong>, <strong>LIMITED</strong>, or
-        <strong>NOT DIRECTLY REPRESENTABLE</strong> by browser mechanics. It
-        runs entirely in your browser, never sends or stores the request, and
+        <strong>NOT DIRECTLY REPRESENTABLE</strong> by browser mechanics. Likely
+        CSRF-token fields (form, JSON key or <code>X-*</code> header) are listed
+        and can be left out, and a PoC that ends up sending no guard at all is
+        marked <strong>NOT ASSESSED</strong> rather than reported as a result.
+        It runs entirely in your browser, never sends or stores the request, and
         never executes the PoC.
       </p>
       <p class="std-line">OWASP WSTG-SESS-05 · CWE-352</p>
@@ -199,7 +202,7 @@
       <tbody>
         <tr><td class="k">DMARC</td><td>20</td><td>One <code>_dmarc</code> TXT with <code>p=quarantine</code> or <code>p=reject</code>, full <code>pct=100</code> coverage, and no <code>sp=none</code> gap.</td></tr>
         <tr><td class="k">SPF</td><td>15</td><td>Exactly one <code>v=spf1</code> TXT with an <code>-all</code> (or <code>~all</code>) mechanism, within the 10-lookup budget.</td></tr>
-        <tr><td class="k">DKIM</td><td>10</td><td>A <code>v=DKIM1</code> key on a common selector (a miss is never proof of absence).</td></tr>
+        <tr><td class="k">DKIM</td><td>10</td><td>A published, unrevoked key (<code>p=</code> non-empty) on a common selector. The <code>v=DKIM1</code> tag is optional and need not come first (RFC 6376 §3.6.1); a miss is never proof of absence.</td></tr>
         <tr><td class="k">DNSSEC</td><td>10</td><td>DS published at the parent and DNSKEY at the apex.</td></tr>
         <tr><td class="k">Name servers</td><td>10</td><td>At least two authoritative name servers.</td></tr>
         <tr><td class="k">CAA</td><td>5</td><td>A certificate-authority authorization record.</td></tr>
@@ -259,9 +262,10 @@
         <tr><th scope="col">Condition</th><th scope="col">Risk</th></tr>
       </thead>
       <tbody>
-        <tr><td>CSP <code>frame-ancestors</code> is <code>*</code> (or otherwise too open)</td><td>High — modern browsers honor CSP over XFO</td></tr>
-        <tr><td>Restrictive <code>frame-ancestors</code> is set</td><td>Low</td></tr>
-        <tr><td>Only X-Frame-Options protects the page</td><td>Medium — add frame-ancestors</td></tr>
+        <tr><td>CSP <code>frame-ancestors</code> is <code>*</code>, a scheme source (<code>https:</code>), a wildcard host (<code>https://*</code>) or a wildcard port (<code>host:*</code>)</td><td>High — modern browsers honor CSP over XFO, and every one of those sources matches any origin that fits the pattern</td></tr>
+        <tr><td>A duplicate <code>frame-ancestors</code> repeats inside one policy</td><td>The <b>first</b> declaration wins and the repeat is ignored — reported with its own informational finding</td></tr>
+        <tr><td>Restrictive <code>frame-ancestors</code> is set (<code>'none'</code>, <code>'self'</code> or an explicit origin list)</td><td>Low</td></tr>
+        <tr><td>Only X-Frame-Options protects the page</td><td>Low — framing is prevented; adding <code>frame-ancestors</code> is still recommended defense-in-depth, and the summary says so</td></tr>
         <tr><td>Neither control is effective</td><td>High — likely clickjackable</td></tr>
       </tbody>
     </table>
@@ -277,14 +281,14 @@
       </thead>
       <tbody>
         <tr><td class="k">Claim inspection</td><td>Structural decode &amp; timestamps</td><td>Validates <code>iat</code>, <code>nbf</code>, <code>exp</code> (with configurable clock skew), <code>iss</code>, <code>aud</code>, and <code>sub</code> without requiring a key.</td></tr>
-        <tr><td class="k">Crypto verification</td><td>Web Crypto API</td><td>Validates HS256/384/512, RS256/384/512, PS256/384/512, and ES256/384/512 signatures with algorithm pinning against downgrade and substitution.</td></tr>
+        <tr><td class="k">Crypto verification</td><td>Web Crypto API</td><td>Validates HS256/384/512, RS256/384/512, PS256/384/512, and ES256/384/512 signatures with algorithm pinning against downgrade and substitution. An explicit expected algorithm is the policy; “Auto” falls back to the supplied key’s alg and then to the token header’s, and says in the result when it did — the header never silently becomes the policy. A key whose own alg disagrees with the header is rejected, and a signature whose byte length cannot belong to the declared HS/ES algorithm is flagged.</td></tr>
         <tr><td class="k">Test variants</td><td>Authorized template generation</td><td>Constructs <code>alg:none</code>, RSA-to-HMAC key confusion, embedded JWK, <code>jku</code>/<code>x5u</code> header injection, and <code>kid</code> path traversal test templates for authorized verification.</td></tr>
         <tr><td class="k">VAPT recommendations</td><td>Context-aware rule engine</td><td>Derives prioritized, severity-tagged (CRITICAL / HIGH / INFO) test vectors from the decoded token's algorithm, headers and claims; each builds locally as a labelled TEST PAYLOAD with Burp Suite steps naming the risky (HTTP 200) versus expected (401/403) response. Suggestions are vectors, never findings.</td></tr>
         <tr><td class="k">Secret dictionary test</td><td>Isolated Web Worker</td><td>Offline candidate search against HMAC signatures without sending tokens or candidate passwords over the wire.</td></tr>
       </tbody>
     </table>
     <p style="margin: 16px 0 0;">
-      JWT evaluation produces no artificial score: tokens are either cryptographically valid or invalid for the provided key, claims either pass or fail, and variant templates and VAPT payloads are labelled as test artifacts, never findings.
+      JWT evaluation produces no artificial score: tokens are either cryptographically valid or invalid for the provided key, claims either pass or fail, and variant templates and VAPT payloads are labelled as test artifacts, never findings. The Markdown export carries the token’s shape, never its credentials: a claim whose name looks credential-bearing (password, secret, token, session, <code>api_key</code>, <code>*Key</code>, …) is reported as “present, value withheld”, while role, scope, issuer and audience stay readable.
     </p>
   </article>
 

@@ -35,7 +35,14 @@ from clickjacking_validator import (
     validate_target,
 )
 from cors_validator import ATTACKER_A, ATTACKER_B, NULL_ORIGIN, scan_cors
-from csp_checker import grade_csp_from_map, parse_policy, split_policies
+from csp_checker import (
+    grade_csp_from_header,
+    grade_csp_from_map,
+    looks_like_csp_policy,
+    parse_policy,
+    split_pasted_header_fields,
+    split_policies,
+)
 from security_headers import (
     check_coep,
     check_cookies,
@@ -238,6 +245,826 @@ class MultipleCspFrameAncestorsTests(unittest.TestCase):
         out = json.loads(proc.stdout.strip().splitlines()[-1])
         self.assertEqual(out["a"], "protected")
         self.assertEqual(out["b"], "weak")
+
+class FrameAncestorsStrictnessTests(unittest.TestCase):
+    """CSP3 wildcards that look restrictive but are not, and duplicate
+    directives inside one policy.
+
+    Both were false negatives in the Clickjacking Validator: `https:` and
+    `https://*` were scored PROTECTED, and a `*` written before a `'none'`
+    duplicate was also scored PROTECTED because the parser kept the last
+    directive. HIGH-risk pages were reported as protected, which is the one
+    error a security tool must not make.
+    """
+
+    def test_scheme_source_is_not_protection(self):
+        for csp in ("frame-ancestors https:", "frame-ancestors http:"):
+            with self.subTest(csp=csp):
+                self.assertEqual(assess_frame_ancestors(csp).status, "weak")
+
+    def test_wildcard_host_and_port_are_not_protection(self):
+        for csp in (
+            "frame-ancestors https://*",
+            "frame-ancestors http://*",
+            "frame-ancestors https://app.example:*",
+        ):
+            with self.subTest(csp=csp):
+                self.assertEqual(assess_frame_ancestors(csp).status, "weak")
+
+    def test_real_allowlist_is_still_protection(self):
+        for csp in (
+            "frame-ancestors https://trusted.example",
+            "frame-ancestors 'self'",
+            "frame-ancestors 'none'",
+            "frame-ancestors https://a.example https://b.example",
+        ):
+            with self.subTest(csp=csp):
+                self.assertEqual(assess_frame_ancestors(csp).status, "protected")
+
+    def test_first_duplicate_directive_wins(self):
+        self.assertEqual(
+            assess_frame_ancestors("frame-ancestors *; frame-ancestors 'none'").status,
+            "weak",
+        )
+        self.assertEqual(
+            assess_frame_ancestors("frame-ancestors 'none'; frame-ancestors *").status,
+            "protected",
+        )
+
+    def test_duplicate_is_reported_as_its_own_finding(self):
+        from clickjacking_validator import grade_clickjacking_from_map
+
+        result = grade_clickjacking_from_map(
+            "https://t.example", 200, "https://t.example",
+            {"content-security-policy": "frame-ancestors *; frame-ancestors 'none'"},
+        )
+        names = [f.name for f in result.findings]
+        self.assertIn("CSP duplicate directive", names)
+        self.assertEqual(result.risk, "high")
+
+    def test_none_beside_an_origin_is_ignored(self):
+        # CSP3: 'none' must be the only source value, otherwise it is dropped
+        # and the remaining allowlist applies.
+        result = assess_frame_ancestors("frame-ancestors 'none' https://partner.example")
+        self.assertEqual(result.status, "weak")
+
+    def test_csp_auditor_agrees_with_the_clickjacking_tool(self):
+        """One header must not grade two ways across two tools."""
+        from csp_checker import grade_csp_from_map
+
+        for csp, severity in (
+            ("frame-ancestors *", "high"),
+            ("frame-ancestors https:", "high"),
+            ("frame-ancestors https://*", "high"),
+        ):
+            with self.subTest(csp=csp):
+                result = grade_csp_from_map(
+                    "https://t.example", 200, "https://t.example",
+                    {"content-security-policy": csp},
+                )
+                framing = [c for c in result.checks if c.name == "Framing control"][0]
+                self.assertEqual(framing.status, "weak")
+                self.assertEqual(framing.severity, severity)
+
+    def test_headers_tool_does_not_forgive_xfo_for_a_wildcard(self):
+        """The XFO deduction drops only for a genuine framing allowlist."""
+        from security_headers import frame_ancestors_restricts, grade_headers_from_map
+
+        for csp in ("frame-ancestors *", "frame-ancestors https:", "frame-ancestors https://*"):
+            with self.subTest(csp=csp):
+                self.assertFalse(frame_ancestors_restricts(csp))
+        self.assertTrue(frame_ancestors_restricts("frame-ancestors https://trusted.example"))
+
+        weak = grade_headers_from_map(
+            "https://t.example", 200, "https://t.example",
+            {"content-security-policy": "frame-ancestors https:"},
+        )
+        xfo = [c for c in weak.checks if c.name == "X-Frame-Options"][0]
+        self.assertEqual(xfo.deduction, 15)
+
+    def test_js_twin_matches_for_wildcards_and_duplicates(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        harness = r"""
+const cases = [
+  "frame-ancestors https:",
+  "frame-ancestors https://*",
+  "frame-ancestors https://app.example:*",
+  "frame-ancestors *",
+  "frame-ancestors *; frame-ancestors 'none'",
+  "frame-ancestors 'none'; frame-ancestors *",
+  "frame-ancestors 'none'",
+  "frame-ancestors https://trusted.example"
+];
+console.log(JSON.stringify(cases.map((csp) => ({
+  csp: csp,
+  cj: gradeClickjackingFromMap("https://t.example", 200, "https://t.example",
+        {"content-security-policy": csp}, "test").risk,
+  framing: (gradeCspFromMap("https://t.example", 200, "https://t.example",
+        {"content-security-policy": csp}).checks
+        .filter((c) => c.name === "Framing control")[0] || {}).severity,
+  restricts: frameAncestorsRestricts(csp)
+}))));
+"""
+        script = (
+            "const document = { documentElement: { classList: { add() {} } } };\n"
+            "const window = { __cbEngine: {}, location: { origin: 'https://example.test', "
+            "pathname: '/' }, addEventListener() {} };\n"
+            "const localStorage = { getItem(){return null;}, setItem(){}, removeItem(){} };\n"
+            "const sessionStorage = localStorage;\n"
+            + (ROOT / "js" / "app.js").read_text(encoding="utf-8")
+            + harness
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(script)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], cwd=str(ROOT), capture_output=True, text=True, timeout=30)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        got = {row["csp"]: row for row in json.loads(proc.stdout.strip().splitlines()[-1])}
+        self.assertEqual(got["frame-ancestors https:"]["cj"], "high")
+        self.assertEqual(got["frame-ancestors https://*"]["cj"], "high")
+        self.assertEqual(got["frame-ancestors https://app.example:*"]["cj"], "high")
+        self.assertEqual(got["frame-ancestors *; frame-ancestors 'none'"]["cj"], "high")
+        self.assertEqual(got["frame-ancestors 'none'; frame-ancestors *"]["cj"], "low")
+        self.assertEqual(got["frame-ancestors 'none'"]["cj"], "low")
+        self.assertEqual(got["frame-ancestors https://trusted.example"]["cj"], "low")
+        self.assertEqual(got["frame-ancestors https://*"]["framing"], "high")
+        self.assertFalse(got["frame-ancestors https:"]["restricts"])
+        self.assertTrue(got["frame-ancestors https://trusted.example"]["restricts"])
+
+
+class ClickjackingPageContractTests(unittest.TestCase):
+    """Tool 01 UI/UX regressions found in the 2026-11-20 audit."""
+
+    def setUp(self) -> None:
+        self.page = (ROOT / "tools" / "clickjacking" / "index.html").read_text(encoding="utf-8")
+        self.js = (ROOT / "js" / "tool.clickjacking.js").read_text(encoding="utf-8")
+        self.css = (ROOT / "css" / "app.css").read_text(encoding="utf-8")
+
+    def test_relay_consent_is_only_asked_when_a_relay_is_reachable(self):
+        self.assertIn("relayGateNeeded(url)", self.js)
+        self.assertNotIn("const consent = await ensureRelayConsent(url);", self.js)
+
+    def test_provenance_is_never_hidden_on_a_low_result(self):
+        # The chip used to be hidden when protection was ENABLED.
+        self.assertNotIn('$("sourceChip").classList.add("hidden")', self.js)
+
+    def test_live_or_cached_tag_is_rendered_in_the_report_head(self):
+        self.assertIn("scanTag(data)", self.js)
+        self.assertIn('id="reportTitleFlag"', self.page)
+
+    def test_frame_status_is_a_live_region(self):
+        status = self.page[self.page.index('id="frameStatus"'):]
+        status = status[:status.index(">")]
+        self.assertIn('role="status"', status)
+        self.assertIn('aria-live="polite"', status)
+
+    def test_stage_height_is_fluid_not_fixed(self):
+        rule = self.css[self.css.index(".stage {"):]
+        rule = rule[:rule.index("}")]
+        self.assertIn("clamp(", rule)
+        self.assertNotIn("height: 440px", rule)
+
+    def test_frame_viewport_switcher_exists_and_is_wired(self):
+        self.assertIn('data-frame-width="100%"', self.page)
+        self.assertIn('data-frame-width="390"', self.page)
+        self.assertIn('aria-pressed="true"', self.page)
+        self.assertIn("selectFrameWidth", self.js)
+        self.assertIn(".chip-btn[aria-pressed=\"true\"]", self.css)
+
+    def test_poc_overlay_is_disabled_until_a_frame_loads(self):
+        self.assertIn('$("togglePoc").disabled = true;', self.js)
+        self.assertIn('$("togglePoc").disabled = false;', self.js)
+
+    def test_print_hides_the_viewport_toolbar(self):
+        start = self.css.index("@media print")
+        block = self.css[start:self.css.index("@media (max-width: 760px)", start)]
+        self.assertIn(".stage-toolbar { display: none; }", block)
+
+
+class HeaderParsingStrictnessTests(unittest.TestCase):
+    """Tool 02, 2026-11-20 audit: four header-parsing defects that produced
+    wrong grades. Each one is pinned in Python and against the JS twin via
+    tests/grader_fixtures.json; these assert the reason text as well, because
+    an analyst has to be able to see *why* a header they wrote is not working.
+    """
+
+    # --- HSTS (RFC 6797 §6.1) -------------------------------------------
+    def test_hsts_allows_whitespace_around_the_equals_sign(self):
+        from security_headers import check_hsts
+
+        check = check_hsts("max-age = 31536000; includeSubDomains", True)
+        self.assertEqual(check.status, "ok")
+        self.assertEqual(check.deduction, 0)
+
+    def test_hsts_field_is_ignored_when_a_directive_is_invalid(self):
+        from security_headers import check_hsts
+
+        cases = {
+            "max-age=31536000; includeSubDomains=yes": "valueless",
+            "max-age=31536000; max-age=0": "more than once",
+            "max-age=one-year": "not a non-negative integer",
+            "max-age=31536000; includeSubDomains\nmax-age=0": "more than one",
+        }
+        for value, needle in cases.items():
+            with self.subTest(value=value):
+                check = check_hsts(value, True)
+                self.assertEqual(check.status, "weak")
+                self.assertEqual(check.deduction, 15)
+                self.assertIn(needle, check.detail)
+
+    def test_hsts_without_max_age_is_not_protection(self):
+        from security_headers import check_hsts
+
+        check = check_hsts("includeSubDomains", True)
+        self.assertEqual(check.status, "missing")
+        self.assertIn("ignore it entirely", check.detail)
+
+    def test_hsts_preload_is_mentioned_as_unverified(self):
+        from security_headers import check_hsts
+
+        check = check_hsts("max-age=31536000; includeSubDomains; preload", True)
+        self.assertEqual(check.status, "ok")
+        self.assertIn("preload", check.detail)
+
+    # --- Referrer-Policy -------------------------------------------------
+    def test_referrer_policy_uses_the_last_recognised_value(self):
+        from security_headers import check_referrer
+
+        # A fallback chain: the last value a browser understands is the one
+        # that applies. Reading the first token scored both of these backwards.
+        self.assertEqual(check_referrer("no-referrer, ultra-new-policy").status, "ok")
+        weak = check_referrer("no-referrer, unsafe-url")
+        self.assertEqual(weak.status, "weak")
+        self.assertEqual(weak.deduction, 10)
+        self.assertIn("fallback chain", weak.detail)
+        self.assertEqual(check_referrer("unsafe-url, no-referrer").status, "ok")
+
+    def test_referrer_policy_with_no_recognised_value_says_so(self):
+        from security_headers import check_referrer
+
+        check = check_referrer("totally-made-up")
+        self.assertEqual(check.status, "weak")
+        self.assertIn("recognised policy", check.detail)
+
+    # --- Permissions-Policy ---------------------------------------------
+    def test_permissions_policy_does_not_flag_self_as_a_wildcard(self):
+        from security_headers import check_permissions
+
+        for value in (
+            "camera=self, microphone=self",
+            'camera=(self "https://partner.example"), geolocation=()',
+            "geolocation=()",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(check_permissions(value).status, "ok")
+
+    def test_permissions_policy_finds_the_real_wildcard_forms(self):
+        from security_headers import check_permissions
+
+        for value in ("camera=*", "camera=(*)", "camera=(self *)"):
+            with self.subTest(value=value):
+                check = check_permissions(value)
+                self.assertEqual(check.status, "weak")
+                self.assertIn("wildcard", check.detail)
+
+    def test_permissions_policy_reports_unknown_feature_names(self):
+        from security_headers import check_permissions
+
+        check = check_permissions("camera=self, micrphone=self")
+        self.assertEqual(check.status, "weak")
+        self.assertIn("micrphone", check.detail)
+
+    # --- CSP Report-Only -------------------------------------------------
+    def test_report_only_alone_is_described_as_enforcing_nothing(self):
+        from security_headers import grade_headers_from_map
+
+        result = grade_headers_from_map(
+            "https://t.example", 200, "https://t.example",
+            {"content-security-policy-report-only": "default-src 'self'"},
+        )
+        ro = [c for c in result.checks if c.name == "CSP-Report-Only"][0]
+        self.assertIn("no policy is actually in force", ro.detail)
+        self.assertIn("Content-Security-Policy", [c.name for c in result.checks])
+
+    def test_js_twin_parses_the_same_header_edge_cases(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        harness = r"""
+const cases = [
+  ["Strict-Transport-Security", "max-age = 31536000; includeSubDomains"],
+  ["Strict-Transport-Security", "max-age=31536000; includeSubDomains=yes"],
+  ["Strict-Transport-Security", "max-age=31536000; max-age=0"],
+  ["Strict-Transport-Security", "includeSubDomains"],
+  ["Referrer-Policy", "no-referrer, unsafe-url"],
+  ["Referrer-Policy", "unsafe-url, no-referrer"],
+  ["Permissions-Policy", "camera=self, microphone=self"],
+  ["Permissions-Policy", "camera=(*)"],
+  ["Permissions-Policy", "camera=self, micrphone=self"]
+];
+console.log(JSON.stringify(cases.map((pair) => {
+  const h = {};
+  h[pair[0].toLowerCase()] = pair[1];
+  const r = gradeHeadersFromMap("https://t.example", 200, "https://t.example", h, "test");
+  const name = pair[0] === "Referrer-Policy" ? "Referrer-Policy"
+    : pair[0] === "Permissions-Policy" ? "Permissions-Policy" : "Strict-Transport-Security";
+  const c = r.checks.filter((x) => x.name === name)[0];
+  return { header: pair[0], value: pair[1], status: c.status, deduction: c.deduction };
+})));
+"""
+        script = (
+            "const document = { documentElement: { classList: { add() {} } } };\n"
+            "const window = { __cbEngine: {}, location: { origin: 'https://example.test', "
+            "pathname: '/' }, addEventListener() {} };\n"
+            "const localStorage = { getItem(){return null;}, setItem(){}, removeItem(){} };\n"
+            "const sessionStorage = localStorage;\n"
+            + (ROOT / "js" / "app.js").read_text(encoding="utf-8")
+            + harness
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(script)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], cwd=str(ROOT), capture_output=True, text=True, timeout=30)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        got = json.loads(proc.stdout.strip().splitlines()[-1])
+        by_value = {(g["header"], g["value"]): g for g in got}
+        expect = {
+            ("Strict-Transport-Security", "max-age = 31536000; includeSubDomains"): ("ok", 0),
+            ("Strict-Transport-Security", "max-age=31536000; includeSubDomains=yes"): ("weak", 15),
+            ("Strict-Transport-Security", "max-age=31536000; max-age=0"): ("weak", 15),
+            ("Strict-Transport-Security", "includeSubDomains"): ("missing", 15),
+            ("Referrer-Policy", "no-referrer, unsafe-url"): ("weak", 10),
+            ("Referrer-Policy", "unsafe-url, no-referrer"): ("ok", 0),
+            ("Permissions-Policy", "camera=self, microphone=self"): ("ok", 0),
+            ("Permissions-Policy", "camera=(*)"): ("weak", 5),
+            ("Permissions-Policy", "camera=self, micrphone=self"): ("weak", 5),
+        }
+        for key, (status, deduction) in expect.items():
+            with self.subTest(key=key):
+                self.assertIn(key, by_value)
+                self.assertEqual(by_value[key]["status"], status, key)
+                self.assertEqual(by_value[key]["deduction"], deduction, key)
+
+
+class HeadersPageContractTests(unittest.TestCase):
+    """Tool 02 UI/UX regressions found in the 2026-11-20 audit."""
+
+    def setUp(self) -> None:
+        self.page = (ROOT / "tools" / "headers" / "index.html").read_text(encoding="utf-8")
+        self.js = (ROOT / "js" / "tool.headers.js").read_text(encoding="utf-8")
+        self.css = (ROOT / "css" / "app.css").read_text(encoding="utf-8")
+
+    def test_relay_consent_is_only_asked_when_a_relay_is_reachable(self):
+        self.assertIn("relayGateNeeded(url)", self.js)
+        self.assertNotIn("const consent = await ensureRelayConsent(url);", self.js)
+
+    def test_live_or_cached_tag_is_rendered_in_the_report_head(self):
+        self.assertIn("scanTag(data)", self.js)
+
+    def test_grade_badge_is_named_for_assistive_tech(self):
+        self.assertIn('$("grade").setAttribute("role", "img")', self.js)
+        self.assertIn("Grade ", self.js)
+
+    def test_a_rescan_marks_the_previous_report_busy(self):
+        self.assertIn('results.setAttribute("aria-busy", "true")', self.js)
+        self.assertIn("is-refreshing", self.js)
+        self.assertIn('$("results").removeAttribute("aria-busy")', self.js)
+
+    def test_refreshing_state_is_styled_and_prints_at_full_strength(self):
+        self.assertIn(".results.is-refreshing .report-card", self.css)
+        start = self.css.index("@media print")
+        block = self.css[start:self.css.index("@media (max-width: 760px)", start)]
+        self.assertIn(".results.is-refreshing .report-card", block)
+
+    def test_unreachable_grade_has_a_style(self):
+        # The controller has always assigned .grade.unknown; the stylesheet
+        # never defined it, so the badge rendered uncoloured.
+        self.assertIn(".grade.unknown {", self.css)
+
+
+class HeadersUngradedResultTests(unittest.TestCase):
+    """Tool 02 addendum: an unfinished request must not be reported as 0/F.
+
+    Found only by driving the live server (``GET /api/headers?url=…`` against a
+    host whose TLS handshake fails): the engine returned ``score: 0,
+    grade: "F", risk: "unknown"`` for a request that never completed, so the
+    page rendered a *graded* zero beside a verdict of UNKNOWN and the Markdown,
+    JSON, CSV and HTML exports all carried a letter grade for a scan that never
+    happened. The sibling engines (CSP, CORS, clickjacking) already reported
+    ``risk: "unknown"`` with no score; headers was the outlier.
+    """
+
+    def _run_app_js(self, harness: str):
+        """Run a fragment against js/app.js in a bare Node context.
+
+        The stub globals mirror BrowserUxContractTests._run_app_js; the exports
+        are pure functions over a result object, so no DOM is needed.
+        """
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        script = (
+            "const document = { documentElement: { classList: { add() {} } } };\n"
+            "const window = { __cbEngine: {}, location: { origin: 'https://example.test', "
+            "pathname: '/' }, addEventListener() {} };\n"
+            "const localStorage = { getItem(){return null;}, setItem(){}, removeItem(){} };\n"
+            "const sessionStorage = localStorage;\n"
+            + (ROOT / "js" / "app.js").read_text(encoding="utf-8")
+            + "\n" + harness
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as handle:
+            handle.write(script)
+            path = handle.name
+        try:
+            proc = subprocess.run(
+                [node, path], cwd=str(ROOT), capture_output=True, text=True, timeout=60
+            )
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def test_transport_failure_is_ungraded(self):
+        from security_headers import scan_headers
+
+        # 127.0.0.1:1 is refused immediately by the OS — a deterministic
+        # transport failure that never leaves the sandbox.
+        result = scan_headers("http://127.0.0.1:1/", timeout=3.0, allow_private=True)
+        self.assertIsNone(result.status_code)
+        self.assertIsNone(result.score, "a failed request has no score to report")
+        self.assertEqual(result.grade, "", "a failed request has no letter grade")
+        self.assertEqual(result.risk, "unknown")
+        payload = result.to_dict()
+        self.assertIsNone(payload["score"])
+        self.assertEqual(payload["grade"], "")
+
+    def test_rejected_target_is_ungraded(self):
+        from security_headers import scan_headers
+
+        # Validation refusal (credential in URL) — also nothing measured.
+        result = scan_headers("https://alice:hunter2@example.com/", timeout=3.0)
+        self.assertIsNone(result.score)
+        self.assertEqual(result.grade, "")
+        self.assertEqual(result.risk, "unknown")
+
+    def test_human_output_never_prints_a_zero_for_an_ungraded_result(self):
+        import io
+        from contextlib import redirect_stdout
+
+        from security_headers import print_human, scan_headers
+
+        result = scan_headers("http://127.0.0.1:1/", timeout=3.0, allow_private=True)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            print_human(result)
+        out = buf.getvalue()
+        self.assertNotIn("0/100", out)
+        self.assertIn("Score:       —", out)
+
+    def test_a_measured_zero_is_still_a_graded_f(self):
+        # The fix must not blur the two cases: a reachable target that is
+        # missing every header really is a scored F.
+        result = grade_headers_from_map("https://example.com/", 200, "https://example.com/", {})
+        self.assertIsNotNone(result.score, "a measured response must carry a score")
+        self.assertEqual(result.grade, "F")
+        self.assertEqual(result.risk, "high")
+        self.assertLess(result.score, 45)
+
+    def test_hosted_fallback_payload_carries_no_grade(self):
+        # js/app.js apiHeaders() built a 0/"F" payload for a lookup it could not
+        # perform, which is what put a graded zero on screen next to
+        # "Could not read headers". Assert the literal payload shape, since the
+        # page controller now honours data.grade rather than inventing one.
+        js = (ROOT / "js" / "app.js").read_text(encoding="utf-8")
+        start = js.index("async function gradeHeadersLive(url) {")
+        end = js.index("async function gradeCspLive(url) {")
+        block = js[start:end]
+        self.assertIn('score: null, grade: "", risk: "unknown"', block)
+        self.assertNotIn('score: 0, grade: "F"', block)
+
+    def test_csp_exports_are_titled_csp_not_security_headers(self):
+        # markdownKind() matched "checks + grade" as headers *before* it looked
+        # for a CSP payload, so a graded CSP audit exported as
+        # "# CyberBuddy — Security Headers Report" in Markdown, CSV and HTML.
+        # Both grader families carry checks and a grade, so the CSP-only field
+        # must be tested first.
+        context = "\n".join([
+            'const csp = gradeCspFromMap("https://example.com", 200, "https://example.com",',
+            '  {"content-security-policy": "default-src *"});',
+            'const headers = gradeHeadersFromMap("https://example.com", 200, "https://example.com", {});',
+            'const dns = gradeDnsFromRecords("example.com", {A: ["203.0.113.10"]}, {A: "NOERROR"}, "t");',
+            'console.log(JSON.stringify({',
+            '  csp: { kind: markdownKind(csp), title: reportToolTitle(csp),',
+            '    md: toMarkdown(csp).split("\\n")[0], csv: toCsv(csp) },',
+            '  headers: { kind: markdownKind(headers), title: reportToolTitle(headers) },',
+            '  dns: { kind: markdownKind(dns), title: reportToolTitle(dns) }',
+            '}));',
+        ])
+        result = self._run_app_js(context)
+        self.assertEqual(result["csp"]["kind"], "csp")
+        self.assertEqual(result["csp"]["title"], "CSP Policy Auditor")
+        self.assertIn("CSP Policy Auditor Report", result["csp"]["md"])
+        self.assertNotIn("Security Headers", result["csp"]["md"])
+        self.assertIn("CSP Policy Auditor", result["csp"]["csv"])
+        self.assertEqual(result["headers"]["kind"], "headers")
+        self.assertEqual(result["headers"]["title"], "Security Headers")
+        self.assertEqual(result["dns"]["kind"], "dns")
+
+    def test_ungraded_results_never_reach_an_export_as_a_grade(self):
+        # An HTTP 429 / NXDOMAIN / refused lookup carries grade "—" and, in
+        # DNS's case, score 0. Every human-readable export must show the
+        # absence of a grade instead of "Grade — (0/100)".
+        context = "\n".join([
+            'const data = { url: "https://example.com", final_url: "https://example.com",',
+            '  status_code: 429, risk: "unknown", grade: "—", score: 0, domain: "example.com",',
+            '  summary: "HTTP status 429 received.", checks: [{ name: "HTTP status", status: "info", detail: "rate limited" }] };',
+            'const md = toMarkdown(data);',
+            'const csv = toCsv(data);',
+            'const html = toStandaloneHtml(data);',
+            'const card = buildEvidenceCardSpec(data, "Security Headers");',
+            'console.log(JSON.stringify({ md: md, csv: csv, html: html, hero: card.hero,',
+            '  leak: /Grade [A-F]/.test(md) || /GRADE [A-F]/.test(card.hero) || /— · 0\\/100/.test(html) }));',
+        ])
+        result = self._run_app_js(context)
+        self.assertFalse(result["leak"], result["md"][:400])
+        self.assertIn("not graded", result["md"])
+        self.assertNotIn("Grade —", result["md"])
+        self.assertNotIn("GRADE", result["hero"])
+
+    def test_a_measured_grade_still_reaches_every_export(self):
+        context = "\n".join([
+            'const data = { url: "https://example.com", final_url: "https://example.com", status_code: 200,',
+            '  risk: "high", grade: "F", score: 20,',
+            '  summary: "Missing headers.", checks: [{ name: "CSP", status: "missing", detail: "absent" }] };',
+            'console.log(JSON.stringify({ md: toMarkdown(data), csv: toCsv(data), html: toStandaloneHtml(data),',
+            '  card: buildEvidenceCardSpec(data, "Security Headers").hero }));',
+        ])
+        result = self._run_app_js(context)
+        self.assertIn("Grade F (20/100)", result["md"])
+        self.assertIn("GRADE F · 20/100", result["card"])
+        self.assertIn("F · 20/100", result["html"])
+        # CSV metadata rows: record_type, key, "", "", value, "", ""
+        self.assertIn('"metadata","grade","","","F","",""', result["csv"])
+        self.assertIn('"metadata","score","","","20","",""', result["csv"])
+
+    def test_an_http_error_response_is_not_a_network_failure(self):
+        # The engine reached the host and got a status code; the page said
+        # "Target not reachable", which sends a reader hunting a DNS or TLS
+        # fault for a site that just answered. Both controllers must key
+        # "unreachable" on the missing-response flag, not on the status code.
+        headers_js = (ROOT / "js" / "tool.headers.js").read_text(encoding="utf-8")
+        csp_js = (ROOT / "js" / "tool.csp.js").read_text(encoding="utf-8")
+        self.assertIn("const noResponse = !!data._unreachable;", headers_js)
+        self.assertIn("const unreachable = !!data._unreachable;", csp_js)
+        for js, name in ((headers_js, "tool.headers.js"), (csp_js, "tool.csp.js")):
+            with self.subTest(controller=name):
+                # The risk label and banner class must follow the response
+                # flag alone; a status-code test there re-labels a live host.
+                self.assertNotIn('risk + (unreachable ? "unreachable"', js)
+        self.assertIn('"CSP posture: NOT GRADED — HTTP " + data.status_code + " response cannot be assessed"', csp_js)
+
+    def test_an_unassessed_cors_probe_is_not_reported_as_an_observation(self):
+        # A 415 or a 4xx to every probe reaches the export with risk "unknown".
+        # The evidence card said "NO ARBITRARY-ORIGIN REFLECTION OBSERVED ·
+        # UNKNOWN" while the page's own verdict for that result says NOT
+        # ASSESSED — the card claimed an observation never made.
+        context = "\n".join([
+            'const unknown = buildEvidenceCardSpec({ url: "https://e.com", checks: [],',
+            '  origins_tested: ["https://a.test", "https://b.test"], risk: "unknown", headers: {} }, "CORS Validator");',
+            'const pass = buildEvidenceCardSpec({ url: "https://e.com", checks: [],',
+            '  origins_tested: ["https://a.test", "https://b.test"], risk: "low", headers: {} }, "CORS Validator");',
+            'console.log(JSON.stringify({ unknown: unknown.hero, pass: pass.hero }));',
+        ])
+        result = self._run_app_js(context)
+        self.assertNotIn("NO ARBITRARY-ORIGIN REFLECTION OBSERVED", result["unknown"])
+        self.assertIn("NOT ASSESSED", result["unknown"])
+        self.assertEqual(result["pass"], "NO ARBITRARY-ORIGIN REFLECTION OBSERVED · PASS")
+
+    def test_suite_chip_shows_no_score_without_a_grade(self):
+        # "Headers · UNKNOWN · 0/100" is a measurement that was never taken.
+        context = "\n".join([
+            'console.log(JSON.stringify({',
+            '  ungraded: suiteToolChip("Headers", { risk: "unknown", grade: "—", score: 0 }, true),',
+            '  graded: suiteToolChip("Headers", { risk: "high", grade: "F", score: 20 }, true),',
+            '  dnsUngraded: suiteToolChip("DNS", { risk: "unknown", grade: "—", score: 0 }, true)',
+            '}));',
+        ])
+        result = self._run_app_js(context)
+        self.assertNotIn("/100", result["ungraded"])
+        self.assertNotIn("/100", result["dnsUngraded"])
+        self.assertIn("20/100", result["graded"])
+        self.assertIn("F", result["graded"])
+
+    def test_page_renders_no_letter_when_nothing_was_graded(self):
+        js = (ROOT / "js" / "tool.headers.js").read_text(encoding="utf-8")
+        # One definition of "graded" drives the gauge, the badge and the
+        # aria-label, so they cannot disagree again.
+        self.assertIn('const measured = !unreachable && score != null && !!data.grade && data.grade !== "—";', js)
+        self.assertIn('$("grade").textContent = measured ? grade : "—";', js)
+        self.assertIn("!measured", js)
+
+
+class CspStrictnessTests(unittest.TestCase):
+    """Tool 03 engine regressions found in the 2026-11-20 audit.
+
+    CSP3 section 6.7.2.7 step 2 returns "Does Not Match" for an empty source
+    list, and both Chrome and Firefox keep the directive with an empty set
+    rather than dropping it, so ``frame-ancestors;`` fails closed exactly like
+    ``frame-ancestors 'none'``. The verdict was already right; the *wording*
+    called an accidental empty value "a restrictive source list", which hid a
+    truncated or templated header from the analyst.
+    """
+
+    def _check(self, header, name):
+        result = grade_csp_from_map(
+            "https://example.test", 200, "https://example.test",
+            {"content-security-policy": header},
+        )
+        return next(check for check in result.checks if check.name == name)
+
+    def test_empty_navigation_directive_says_the_list_is_empty(self):
+        for directive, label in (
+            ("frame-ancestors", "Framing control"),
+            ("base-uri", "Base URL control"),
+            ("form-action", "Form submissions"),
+        ):
+            with self.subTest(directive=directive):
+                check = self._check(f"default-src 'self'; {directive}", label)
+                self.assertEqual(check.status, "ok")
+                self.assertEqual(check.severity, "pass")
+                self.assertIn("no source expressions", check.detail)
+                self.assertIn("empty source list", check.evidence)
+                # The old wording implied an ordinary allowlist was present.
+                self.assertNotIn("restrictive source list", check.detail)
+
+    def test_empty_fetch_directives_also_say_the_list_is_empty(self):
+        for header, name in (
+            ("script-src; default-src 'self'", "Script execution"),
+            ("default-src 'self'; style-src", "Style sources"),
+        ):
+            with self.subTest(name=name):
+                check = self._check(header, name)
+                self.assertEqual(check.status, "ok")
+                self.assertIn("no source expressions", check.detail)
+
+    def test_non_empty_restrictive_lists_keep_the_ordinary_wording(self):
+        check = self._check("default-src 'self'; frame-ancestors 'self'", "Framing control")
+        self.assertEqual(check.status, "ok")
+        self.assertIn("restrictive source list", check.detail)
+
+    def test_clickjacking_tool_agrees_about_an_empty_frame_ancestors(self):
+        finding = assess_frame_ancestors("frame-ancestors")
+        self.assertEqual(finding.status, "protected")
+        self.assertIn("empty source list", finding.evidence)
+        self.assertIn("no source expressions", finding.detail)
+
+    def test_pasted_header_keeps_a_wrapped_field_as_one_policy(self):
+        parsed = grade_csp_from_header(
+            "Content-Security-Policy: default-src 'self'; script-src 'self';\n"
+            "  object-src 'none'; frame-ancestors 'none'"
+        )
+        self.assertEqual(len(split_policies(parsed.policy)), 1, parsed.policy)
+        self.assertEqual(parsed.directives.get("frame-ancestors"), ["'none'"])
+        statuses = {check.name: check.status for check in parsed.checks}
+        self.assertEqual(statuses["Policy syntax"], "ok")
+        self.assertIn("1 enforced policy in the pasted header", parsed.checks[0].detail)
+
+    def test_pasted_header_keeps_a_repeated_field_as_two_policies(self):
+        fields, names = split_pasted_header_fields(
+            "Content-Security-Policy: default-src 'self'\n"
+            "Content-Security-Policy: script-src 'self'"
+        )
+        self.assertEqual(names, ["content-security-policy"])
+        self.assertEqual(len(split_policies(fields["content-security-policy"])), 2)
+        parsed = grade_csp_from_header(
+            "Content-Security-Policy: default-src 'self'\n"
+            "Content-Security-Policy: script-src 'self'"
+        )
+        self.assertIn("2 enforced policies in the pasted header", parsed.checks[0].detail)
+
+    def test_pasted_header_never_mentions_a_response(self):
+        parsed = grade_csp_from_header("default-src 'self'")
+        self.assertIn("pasted header", parsed.checks[0].detail)
+        self.assertNotIn("response polic", parsed.checks[0].detail)
+
+    def test_pasted_report_only_field_without_an_enforced_one(self):
+        parsed = grade_csp_from_header("Content-Security-Policy-Report-Only: default-src *")
+        self.assertEqual(parsed.policy, "")
+        self.assertEqual(parsed.report_only_policy, "default-src *")
+        self.assertIn("no enforced Content-Security-Policy field", parsed.checks[0].detail)
+
+    def test_pasted_parsers_match_the_js_twins(self):
+        """Both paste parsers must fold, split and grade pasted text the same way."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        import tempfile
+
+        pasted = [
+            "Content-Security-Policy: default-src 'self';\n  script-src 'self'",
+            "Content-Security-Policy: default-src 'self'\n"
+            "Content-Security-Policy: script-src 'self'",
+            "default-src 'self';\nframe-ancestors 'none'",
+            "Content-Security-Policy-Report-Only: default-src *",
+            "default-src 'self'; frame-ancestors",
+            "Content-Type: text/html",
+        ]
+        harness = r"""
+const pasted = JSON.parse(require("fs").readFileSync(process.argv[2], "utf8"));
+console.log(JSON.stringify(pasted.map((raw) => {
+  const r = gradeCspFromHeader(raw);
+  return {
+    looks: looksLikeCspPolicy(raw),
+    risk: r.risk,
+    score: r.score,
+    grade: r.grade,
+    details: r.checks.map((c) => c.name + "|" + c.status + "|" + c.severity + "|" + c.detail)
+  };
+})));
+"""
+        script = (
+            "const document = { documentElement: { classList: { add() {} } } };\n"
+            "const window = { __cbEngine: {}, location: { origin: 'https://example.test', "
+            "pathname: '/' }, addEventListener() {} };\n"
+            "const localStorage = { getItem(){return null;}, setItem(){}, removeItem(){} };\n"
+            "const sessionStorage = localStorage;\n"
+            + (ROOT / "js" / "app.js").read_text(encoding="utf-8")
+            + harness
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            script_path = Path(tmp) / "paste.js"
+            payload = Path(tmp) / "paste.json"
+            script_path.write_text(script, encoding="utf-8")
+            payload.write_text(json.dumps(pasted), encoding="utf-8")
+            proc = subprocess.run(
+                [node, str(script_path), str(payload)],
+                cwd=str(ROOT), capture_output=True, text=True, timeout=30,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        browser = json.loads(proc.stdout.strip().splitlines()[-1])
+
+        for raw, js_result in zip(pasted, browser):
+            with self.subTest(pasted=raw[:40]):
+                py_result = grade_csp_from_header(raw)
+                self.assertEqual(looks_like_csp_policy(raw), js_result["looks"])
+                self.assertEqual(py_result.risk, js_result["risk"])
+                self.assertEqual(py_result.score, js_result["score"])
+                self.assertEqual(py_result.grade, js_result["grade"])
+                self.assertEqual(
+                    [f"{c.name}|{c.status}|{c.severity}|{c.detail}" for c in py_result.checks],
+                    js_result["details"],
+                )
+
+    def test_paste_detection_rejects_text_that_is_not_a_policy(self):
+        self.assertFalse(looks_like_csp_policy("Content-Type: text/html"))
+        self.assertFalse(looks_like_csp_policy(""))
+        self.assertTrue(looks_like_csp_policy("frame-ancestors"))
+        self.assertTrue(looks_like_csp_policy("Content-Security-Policy-Report-Only: default-src *"))
+
+
+class CspPageContractTests(unittest.TestCase):
+    """Tool 03 UI/UX regressions found in the 2026-11-20 audit."""
+
+    def setUp(self) -> None:
+        self.page = (ROOT / "tools" / "csp" / "index.html").read_text(encoding="utf-8")
+        self.js = (ROOT / "js" / "tool.csp.js").read_text(encoding="utf-8")
+        self.css = (ROOT / "css" / "app.css").read_text(encoding="utf-8")
+
+    def test_relay_consent_is_only_asked_when_a_relay_is_reachable(self):
+        self.assertIn("relayGateNeeded(url)", self.js)
+        self.assertNotIn("const consent = await ensureRelayConsent(url);", self.js)
+
+    def test_live_or_cached_tag_is_rendered_in_the_report_head(self):
+        self.assertIn("scanTag(data) + unverifiedFlag(data)", self.js)
+
+    def test_verdict_badge_is_named_for_assistive_tech(self):
+        self.assertIn('$("verdict").setAttribute("role", "img")', self.js)
+        self.assertIn("CSP posture grade ", self.js)
+
+    def test_a_reaudit_marks_the_previous_report_busy(self):
+        self.assertIn('results.setAttribute("aria-busy", "true")', self.js)
+        self.assertIn('$("results").removeAttribute("aria-busy")', self.js)
+
+    def test_paste_mode_hides_the_response_facts_it_cannot_supply(self):
+        self.assertIn('id="statusItem"', self.page)
+        self.assertIn('id="methodItem"', self.page)
+        self.assertIn('$("statusItem").classList.toggle("hidden", pasted)', self.js)
+
+    def test_paste_mode_is_validated_by_directive_presence_not_by_verdict(self):
+        # An empty-but-real policy grades F; that is the answer, not bad input.
+        self.assertIn("looksLikeCspPolicy(raw)", self.js)
+
+    def test_declining_the_relay_clears_the_exportable_report(self):
+        self.assertIn("cbLastData = null;", self.js)
+
 
 class OutcomeRollupTests(unittest.TestCase):
     def _cors_result(self, first_headers, second_headers, null_headers=None):
@@ -517,6 +1344,235 @@ console.log(JSON.stringify({
         self.assertIn("GET only", result.summary)
 
 
+class ToolNumberingTests(unittest.TestCase):
+    """The audit labels every tool by its position in the site catalogue.
+
+    Each tool page carries a "Tool NN" kicker. They drifted once — DNS, CSRF
+    and JWT read 07, 05, 06 — and a report that says "Tool 03" means nothing
+    if the site and the page disagree. The catalogue order is stated in three
+    places; all three must agree with each other and with the kickers.
+    """
+
+    ORDER = ["clickjacking", "headers", "cors", "csp", "dns", "csrf", "jwt"]
+
+    def _catalog_order(self) -> list[str]:
+        page = (ROOT / "tools" / "index.html").read_text(encoding="utf-8")
+        return re.findall(r'href="((?:clickjacking|headers|cors|csp|dns|csrf|jwt))/"', page)
+
+    def _menu_order(self) -> list[str]:
+        src = (ROOT / "js" / "app.js").read_text(encoding="utf-8")
+        start = src.index("const TOOLS_MENU = [")
+        end = src.index("];", start)
+        return re.findall(r'href: "/tools/([a-z]+)/"', src[start:end])
+
+    def _prefetch_order(self) -> list[str]:
+        page = (ROOT / "index.html").read_text(encoding="utf-8")
+        return re.findall(r'<link rel="prefetch" href="tools/([a-z]+)/"', page)
+
+    def _kicker(self, slug: str) -> str:
+        page = (ROOT / "tools" / slug / "index.html").read_text(encoding="utf-8")
+        match = re.search(r'class="kicker reveal">Tool\s*(\d+)', page)
+        self.assertIsNotNone(match, f"{slug} has no Tool NN kicker")
+        return match.group(1).lstrip("0")
+
+    def test_catalog_menu_and_prefetch_agree(self):
+        self.assertEqual(self._catalog_order(), self.ORDER)
+        self.assertEqual(self._menu_order(), self.ORDER)
+        self.assertEqual(self._prefetch_order(), self.ORDER)
+
+    def test_every_kicker_matches_its_position_in_the_catalogue(self):
+        for index, slug in enumerate(self.ORDER, start=1):
+            with self.subTest(tool=slug):
+                self.assertEqual(self._kicker(slug), str(index), slug)
+
+    def test_kickers_are_unique(self):
+        numbers = [self._kicker(slug) for slug in self.ORDER]
+        self.assertEqual(len(numbers), len(set(numbers)), numbers)
+
+
+class CorsStrictnessTests(unittest.TestCase):
+    """Tool 03 (CORS) engine regressions found in the 2026-11-20 audit."""
+
+    OK = {"access-control-allow-origin": "https://trusted.example", "vary": "Origin"}
+    REFLECT_A = {"access-control-allow-origin": ATTACKER_A, "vary": "Origin"}
+    REFLECT_B = {"access-control-allow-origin": ATTACKER_B, "vary": "Origin"}
+    NULL_ONLY = {"access-control-allow-origin": "null", "vary": "Origin"}
+
+    def _run(self, responses, **kwargs):
+        with (
+            patch("cors_validator.validate_target"),
+            patch("cors_validator.fetch_headers", side_effect=responses),
+        ):
+            return scan_cors("https://api.example.test/data", **kwargs)
+
+    def _triplet(self, **overrides):
+        responses = [overrides.get("a", {}), overrides.get("b", {}), overrides.get("null", {})]
+        return self._run(
+            [(200, "https://api.example.test/data", h) for h in responses]
+        )
+
+    def test_credentials_are_attributed_to_the_response_that_reflected(self):
+        """ACAC is read per response, not OR-ed across probes."""
+        # No response allows credentials: the reflection is public-data MEDIUM,
+        # and the finding must not claim authenticated reads.
+        plain = self._triplet(a=self.REFLECT_A, b=self.REFLECT_B, null=self.NULL_ONLY)
+        self.assertEqual(plain.risk, "medium")
+        reflected = next(c for c in plain.checks if c.name == "Access-Control-Allow-Origin")
+        self.assertNotIn("authenticated responses", reflected.detail)
+        self.assertIn("public data", reflected.detail)
+        # Only the null probe allows credentials. That is a real finding for the
+        # null origin, but it must not be described as a two-origin reflection
+        # with credentials.
+        null_creds = self._triplet(
+            a=self.REFLECT_A,
+            b=self.REFLECT_B,
+            null={"access-control-allow-origin": "null",
+                  "access-control-allow-credentials": "true", "vary": "Origin"},
+        )
+        self.assertEqual(null_creds.risk, "high")
+        self.assertIn("null Origin", null_creds.summary)
+        reflected = next(c for c in null_creds.checks if c.name == "Access-Control-Allow-Origin")
+        self.assertNotIn("authenticated responses", reflected.detail)
+
+    def test_reflection_with_credentials_on_the_same_response_is_high(self):
+        reflected = dict(self.REFLECT_A, **{"access-control-allow-credentials": "true"})
+        reflected_b = dict(self.REFLECT_B, **{"access-control-allow-credentials": "true"})
+        result = self._triplet(a=reflected, b=reflected_b, null={})
+        self.assertEqual(result.risk, "high")
+        self.assertIn("reflected Origin + credentials", result.summary)
+
+    def test_null_origin_is_not_the_only_finding_when_origins_also_reflect(self):
+        result = self._triplet(
+            a=dict(self.REFLECT_A, **{"access-control-allow-credentials": "true"}),
+            b=dict(self.REFLECT_B, **{"access-control-allow-credentials": "true"}),
+            null=self.NULL_ONLY,
+        )
+        names = [c.name for c in result.checks]
+        self.assertIn("Access-Control-Allow-Origin", names)
+        self.assertIn("Access-Control-Allow-Origin: null", names)
+        self.assertIn("reflected Origin + credentials", result.summary)
+
+    def test_error_status_without_cors_is_not_assessed(self):
+        """A 401 with no ACAO says nothing about the policy — not a pass."""
+        result = self._run([(401, "u", {})] * 3)
+        self.assertEqual(result.risk, "unknown")
+        self.assertEqual(result.tested_methods, [])
+        self.assertEqual(result.unassessed_methods, ["GET"])
+        self.assertIn("HTTP 401", result.summary)
+        self.assertTrue(result.method_results[0]["unassessed"])
+
+    def test_error_status_that_does_carry_cors_is_still_assessed(self):
+        """A 403 that still reflects + allows credentials is real evidence."""
+        reflected_a = dict(self.REFLECT_A, **{"access-control-allow-credentials": "true"})
+        reflected_b = dict(self.REFLECT_B, **{"access-control-allow-credentials": "true"})
+        result = self._run(
+            [(403, "u", reflected_a), (403, "u", reflected_b), (403, "u", {})]
+        )
+        self.assertEqual(result.risk, "high")
+        self.assertEqual(result.tested_methods, ["GET"])
+
+    def test_total_network_failure_is_unknown_not_pass(self):
+        def boom(**kwargs):
+            raise OSError("connection refused")
+
+        result = self._run([boom] * 3)
+        self.assertEqual(result.risk, "unknown")
+        self.assertNotIn("Pass", result.summary)
+
+    def test_preflight_method_matching_uses_tokens(self):
+        """ACAM: POSTPREVIEW does not allow POST; a browser would fail the preflight."""
+        preflight_headers = {
+            "access-control-allow-origin": ATTACKER_A,
+            "access-control-allow-methods": "POSTPREVIEW",
+            "vary": "Origin",
+        }
+        result = self._run(
+            [(200, "u", self.REFLECT_A), (200, "u", self.REFLECT_B), (200, "u", {})]
+            + [(204, "u", preflight_headers)] * 3,
+            methods=["GET"], preflight_methods=["POST"],
+        )
+        check = next(c for c in result.checks if c.name.endswith("Access-Control-Allow-Methods"))
+        self.assertEqual(check.status, "weak")
+        self.assertIn("does not list POST", check.detail)
+
+    def test_preflight_header_matching_accepts_the_wildcard(self):
+        preflight_headers = {
+            "access-control-allow-origin": ATTACKER_A,
+            "access-control-allow-headers": "*",
+            "vary": "Origin",
+        }
+        result = self._run(
+            [(200, "u", self.REFLECT_A), (200, "u", self.REFLECT_B), (200, "u", {})]
+            + [(204, "u", preflight_headers)] * 3,
+            methods=["GET"], preflight_methods=["POST"], preflight_headers=["X-Token"],
+        )
+        check = next(c for c in result.checks if c.name.endswith("Access-Control-Allow-Headers"))
+        self.assertEqual(check.status, "info")
+        self.assertIn("allows requested headers", check.detail)
+
+    def test_preflight_header_matching_rejects_a_longer_token(self):
+        preflight_headers = {
+            "access-control-allow-origin": ATTACKER_A,
+            "access-control-allow-headers": "X-Token-Extra",
+            "vary": "Origin",
+        }
+        result = self._run(
+            [(200, "u", self.REFLECT_A), (200, "u", self.REFLECT_B), (200, "u", {})]
+            + [(204, "u", preflight_headers)] * 3,
+            methods=["GET"], preflight_methods=["POST"], preflight_headers=["X-Token"],
+        )
+        check = next(c for c in result.checks if c.name.endswith("Access-Control-Allow-Headers"))
+        self.assertEqual(check.status, "weak")
+        self.assertIn("missing requested header", check.detail)
+
+    def test_unassessed_rows_use_a_styleable_risk_class(self):
+        def side(url, timeout=15, insecure=False, allow_private=True, extra_headers=None, method="GET"):
+            if method == "HEAD":
+                return (405, "https://api.example.test/data", {})
+            return (200, "https://api.example.test/data", {})
+
+        with patch("cors_validator.validate_target"), patch("cors_validator.fetch_headers", side_effect=side):
+            result = scan_cors("https://api.example.test/data", methods=["GET", "HEAD"])
+        head_row = next(row for row in result.method_results if row["method"] == "HEAD")
+        self.assertTrue(head_row["unassessed"])
+        self.assertEqual(head_row["risk"], "unknown")
+        self.assertIn("HTTP 405", head_row["reason"])
+
+
+class CorsPageContractTests(unittest.TestCase):
+    """Tool 03 (CORS) UI/UX regressions found in the 2026-11-20 audit."""
+
+    def setUp(self) -> None:
+        self.page = (ROOT / "tools" / "cors" / "index.html").read_text(encoding="utf-8")
+        self.js = (ROOT / "js" / "tool.cors.js").read_text(encoding="utf-8")
+        self.css = (ROOT / "css" / "app.css").read_text(encoding="utf-8")
+
+    def test_relay_consent_is_only_asked_when_a_relay_is_reachable(self):
+        self.assertIn("relayGateNeeded(url)", self.js)
+        self.assertNotIn("const consent = await ensureRelayConsent(url);", self.js)
+
+    def test_live_or_cached_tag_is_rendered_in_the_report_head(self):
+        self.assertIn("scanTag(data) + unverifiedFlag(data)", self.js)
+
+    def test_verdict_badge_is_named_for_assistive_tech(self):
+        self.assertIn('$("verdict").setAttribute("role", "img")', self.js)
+        self.assertIn("CORS posture: restrictive", self.js)
+
+    def test_an_unmeasured_probe_is_never_rendered_as_pass(self):
+        self.assertIn('r === "unassessed"', self.js)
+        self.assertIn("NOT ASSESSED", self.js)
+
+    def test_a_reprobe_marks_the_previous_report_busy(self):
+        self.assertIn('results.setAttribute("aria-busy", "true")', self.js)
+        self.assertIn('results.removeAttribute("aria-busy")', self.js)
+
+    def test_declining_the_relay_clears_the_exportable_report(self):
+        self.assertIn("cbLastData = null;", self.js)
+
+    def test_unassessed_badge_has_a_style(self):
+        self.assertIn(".unassessed-badge {", self.css)
+
+
 class CorsBrowserPocTests(unittest.TestCase):
     """Local CORS browser HTML PoC — not a scanner feature.
 
@@ -722,6 +1778,51 @@ class HeaderCheckTests(unittest.TestCase):
     def test_summarize_lists_missing(self):
         text = summarize("C", ["HSTS", "CSP"])
         self.assertIn("HSTS", text)
+
+    def test_f_grade_summary_never_contradicts_the_controls_in_place(self):
+        """Tool 02 (fifth class, closing pass): the F sentence said "treat the
+        site as exposed" while the very next clause listed live controls, so
+        the analyst was told to believe two opposite things."""
+        from security_headers import check_hsts, summarize as summarize_headers
+
+        hsts = check_hsts("max-age=31536000; includeSubDomains", "https")
+        self.assertEqual(hsts.status, "ok")
+        with_controls = summarize_headers("F", ["CSP"], [hsts])
+        self.assertIn("Still in place: Strict-Transport-Security", with_controls)
+        self.assertNotIn("treat the site as exposed", with_controls)
+        self.assertIn("Fix the missing headers", with_controls)
+
+        # Nothing passing: the stronger sentence is accurate and stays.
+        bare = summarize_headers("F", ["CSP"], [])
+        self.assertIn("treat the site as exposed", bare)
+
+    def test_js_summary_matches_the_python_wording(self):
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        script = (
+            "const document = { documentElement: { classList: { add() {} } } };\n"
+            "const window = { __cbEngine: {}, location: { origin: 'https://e.test', pathname: '/' }, addEventListener() {} };\n"
+            + (ROOT / "js" / "app.js").read_text(encoding="utf-8")
+            + "\nconst withControls = gradeHeadersFromMap('https://e.com', 200, 'https://e.com', "
+            "{'strict-transport-security': 'max-age=31536000; includeSubDomains'});\n"
+            "const bare = gradeHeadersFromMap('https://e.com', 200, 'https://e.com', {});\n"
+            "console.log(JSON.stringify({ withControls: withControls.summary, bare: bare.summary }));\n"
+        )
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as handle:
+            handle.write(script)
+            path = handle.name
+        try:
+            proc = subprocess.run([node, path], cwd=str(ROOT), capture_output=True, text=True, timeout=60)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertNotIn("treat the site as exposed", out["withControls"])
+        self.assertIn("Fix the missing headers", out["withControls"])
+        self.assertIn("treat the site as exposed", out["bare"])
 
 
 class CookieTests(unittest.TestCase):
@@ -2805,14 +3906,19 @@ const C = CyberBuddyCsrf;
 const p = C.parseRequest("POST /t?csrf=QUERYSECRET&a=1 HTTP/1.1\nHost: example.com\nContent-Type: text/plain\nX-CSRF-Token: HEADERSECRET\n\nx=y");
 const g = C.generatePoc(p, {});
 const e = C.generatePoc(p, {excluded:{"q:0":true,"h:x-csrf-token":true}});
-console.log(JSON.stringify({status:g.status, html:g.variants[0].html, excluded:e.variants[0].html, excludedStatus:e.status}));
+console.log(JSON.stringify({status:g.status, html:g.variants[0].html, excluded:e.variants[0].html, excludedStatus:e.status, unassessed:e.unassessed, reason:e.reason}));
 ''')
         self.assertEqual(out["status"], "LIMITED")
         self.assertIn('"x-csrf-token": "HEADERSECRET"', out["html"])
-        self.assertEqual(out["excludedStatus"], "READY")
         self.assertNotIn("QUERYSECRET", out["excluded"])
         self.assertNotIn("HEADERSECRET", out["excluded"])
         self.assertIn("https://example.com/t?a=1", out["excluded"])
+        # Excluding the only guard header leaves nothing for the PoC to test.
+        # It used to report READY ("simple request, no preflight") for a PoC
+        # that sends no guard header at all.
+        self.assertEqual(out["excludedStatus"], "LIMITED")
+        self.assertTrue(out["unassessed"])
+        self.assertIn("NOT assessed", out["reason"])
 
     def test_plain_body_exclusion_does_not_use_query_indices(self):
         out = self._run_csrf(r'''
@@ -3127,6 +4233,151 @@ console.log(JSON.stringify({
 ''')
         self.assertEqual(out["a"], "csrf-post-victim.example.com.html")
         self.assertEqual(out["b"], "csrf-get-a-b-c.com.html")
+
+
+class CsrfToolAuditTests(unittest.TestCase):
+    """Tool 06 (CSRF PoC Generator) regressions found in the 2026-11-20 audit."""
+
+    def _run(self, harness: str):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        import tempfile
+        script = (ROOT / "js" / "tool.csrf.js").read_text(encoding="utf-8") + "\n" + harness
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(script)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], cwd=str(ROOT), capture_output=True, text=True, timeout=60)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def test_json_token_fields_are_detected_and_excludable(self):
+        # A JSON body has no "parameters", so `{"csrfToken":"…"}` was reported
+        # as "Body parameters: none" and the token was never offered — the one
+        # field a CSRF PoC must tell the analyst about.
+        out = self._run(r"""
+const C = CyberBuddyCsrf;
+const raw = 'POST /api/p HTTP/1.1\r\nHost: e.com\r\nContent-Type: application/json\r\n\r\n{"csrfToken":"AAA","email":"a@b.c"}';
+const p = C.parseRequest(raw);
+const keep = C.generatePoc(p, {excluded:{}});
+const drop = C.generatePoc(p, {excluded:{"j:csrfToken":true}});
+const bit = (g) => (g.variants[0].html.split("\n").filter((l) => l.indexOf("body:") === 0 || l.indexOf("      body:") === 0)[0] || "");
+console.log(JSON.stringify({
+  tokens: p.tokens.map((t) => [t.name, t.source]),
+  keys: p.jsonKeys.map((k) => k.name),
+  params: keep.params,
+  keep: bit(keep),
+  drop: bit(drop),
+  limitations: drop.limitations.filter((l) => /re-serialized/.test(l))
+}));
+""")
+        self.assertEqual(out["tokens"], [["csrfToken", "json"]])
+        self.assertEqual(out["keys"], ["csrfToken", "email"])
+        self.assertEqual(out["params"]["json"], 2)
+        self.assertIn("csrfToken", out["keep"])
+        self.assertNotIn("csrfToken", out["drop"])
+        self.assertIn("a@b.c", out["drop"])
+        self.assertTrue(out["limitations"])
+
+    def test_non_object_json_is_left_byte_for_byte(self):
+        out = self._run(r"""
+const C = CyberBuddyCsrf;
+const arr = C.parseRequest('POST /a HTTP/1.1\r\nHost: e.com\r\nContent-Type: application/json\r\n\r\n[{"csrfToken":"A"}]');
+const bad = C.parseRequest("POST /a HTTP/1.1\r\nHost: e.com\r\nContent-Type: application/json\r\n\r\n{not json}");
+console.log(JSON.stringify({arrKeys: arr.jsonKeys.length, arrRoundTrip: arr.jsonRoundTrip, badRoundTrip: bad.jsonRoundTrip}));
+""")
+        self.assertEqual(out["arrKeys"], 0)
+        self.assertFalse(out["badRoundTrip"])
+
+    def test_fragment_never_reaches_the_poc(self):
+        # `#results` is client-side only; it used to contaminate the last query
+        # parameter ("page=2#results") and the form action.
+        out = self._run(r"""
+const C = CyberBuddyCsrf;
+const p = C.parseRequest("GET https://app.example.com/search?q=1&page=2#results HTTP/1.1\r\n\r\n");
+const g = C.generatePoc(p, {excluded:{}});
+console.log(JSON.stringify({url: g.url, query: p.queryParams.map((x) => [x.name, x.value]), html: g.variants[0].html}));
+""")
+        self.assertNotIn("#", out["url"])
+        self.assertEqual(out["query"], [["q", "1"], ["page", "2"]])
+        self.assertNotIn("#results", out["html"])
+
+    def test_origin_form_port_decides_the_scheme_and_a_guess_is_disclosed(self):
+        out = self._run(r"""
+const C = CyberBuddyCsrf;
+const rows = {};
+[["app.example.com", ""], ["app.example.com:80", ""], ["app.example.com:443", ""],
+ ["app.example.com:8080", ""], ["10.0.0.5:80", ""]].forEach(([host]) => {
+  const p = C.parseRequest("POST /x HTTP/1.1\r\nHost: " + host + "\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\na=1");
+  const g = C.generatePoc(p, {excluded:{}});
+  rows[host] = {url: p.url, warned: g.limitations.some((l) => /assumes https:\/\//.test(l))};
+});
+console.log(JSON.stringify(rows));
+""")
+        self.assertEqual(out["app.example.com"]["url"], "https://app.example.com/x")
+        self.assertEqual(out["app.example.com:80"]["url"], "http://app.example.com:80/x")
+        self.assertEqual(out["app.example.com:443"]["url"], "https://app.example.com:443/x")
+        # No scheme in the request line: a non-standard port is a guess, so it
+        # must be disclosed in the report (the parse-time `warnings` array was
+        # computed and then never rendered anywhere).
+        self.assertEqual(out["app.example.com:8080"]["url"], "https://app.example.com:8080/x")
+        self.assertTrue(out["app.example.com:8080"]["warned"])
+        self.assertFalse(out["app.example.com:443"]["warned"])
+        self.assertEqual(out["10.0.0.5:80"]["url"], "http://10.0.0.5:80/x")
+
+    def test_excluding_the_only_guard_header_is_reported_as_unassessed(self):
+        # Excluding the sole X-* header left a fetch variant that sends no guard
+        # at all, and the report still promised it tested the guard.
+        out = self._run(r"""
+const C = CyberBuddyCsrf;
+const p = C.parseRequest("POST /x HTTP/1.1\r\nHost: e.com\r\nContent-Type: application/x-www-form-urlencoded\r\nX-Requested-With: XMLHttpRequest\r\n\r\na=1");
+const all = C.generatePoc(p, {excluded:{}});
+const drop = C.generatePoc(p, {excluded:{"h:x-requested-with":true}});
+console.log(JSON.stringify({all: [all.status, all.unassessed], drop: [drop.status, drop.unassessed],
+  reason: drop.reason, html: drop.variants[0].html}));
+""")
+        self.assertEqual(out["all"], ["LIMITED", False])
+        self.assertEqual(out["drop"], ["LIMITED", True])
+        self.assertIn("NOT assessed", out["reason"])
+        self.assertNotIn("x-requested-with", out["html"].lower())
+
+    def test_oversized_or_explosive_input_is_refused_fast(self):
+        out = self._run(r"""
+const C = CyberBuddyCsrf;
+const big = "POST /x HTTP/1.1\r\nHost: e.com\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n" + "a=1&".repeat(200000);
+const many = "POST /x HTTP/1.1\r\nHost: e.com\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n" + "a=1&".repeat(3000);
+const started = Date.now();
+const bigParsed = C.parseRequest(big);
+const manyParsed = C.parseRequest(many);
+console.log(JSON.stringify({bigOk: bigParsed.ok, bigCode: bigParsed.errors[0].code,
+  manyOk: manyParsed.ok, manyCode: manyParsed.errors[0].code, ms: Date.now() - started}));
+""")
+        self.assertFalse(out["bigOk"])
+        self.assertEqual(out["bigCode"], "too-large")
+        self.assertFalse(out["manyOk"])
+        self.assertEqual(out["manyCode"], "too-many-params")
+        # The old path built a 9 MB string and could exhaust the heap; a refusal
+        # must be immediate.
+        self.assertLess(out["ms"], 2000)
+
+    def test_guard_headers_have_their_own_exclusion_panel(self):
+        # X-Requested-With is not "token-like", so before this the canonical
+        # CSRF guard header could not be excluded from the PoC at all.
+        js = (ROOT / "js" / "tool.csrf.js").read_text(encoding="utf-8")
+        page = (ROOT / "tools" / "csrf" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("function renderGuardHeaders(", js)
+        self.assertIn("data-header-uid", js)
+        self.assertIn('id="headerList"', page)
+        self.assertIn('id="headersPanel"', page)
+
+    def test_excluding_a_token_changes_the_panel_copy(self):
+        js = (ROOT / "js" / "tool.csrf.js").read_text(encoding="utf-8")
+        page = (ROOT / "tools" / "csrf" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="tokenNote"', page)
+        self.assertIn("the guard is NOT assessed", js)
 
 
 class VerdictContractTests(unittest.TestCase):
@@ -4897,6 +6148,137 @@ global.FileReaderSync = class { readAsText() { return ''; } };
         self.assertIn("JWT decode &amp; verify", landing)
 
 
+class JwtToolAuditTests(unittest.TestCase):
+    """Tool 07 (JWT Security Workbench) regressions found in the 2026-11-20 audit."""
+
+    def _run(self, harness: str):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        import tempfile
+        script = (ROOT / "js" / "jwt.engine.js").read_text(encoding="utf-8") + "\n" + harness
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(script)
+            path = fh.name
+        try:
+            proc = subprocess.run([node, path], cwd=str(ROOT), capture_output=True, text=True, timeout=60)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def test_markdown_withholds_custom_credential_claims(self):
+        # The redaction list held registered names only, so a password pasted
+        # into a test token travelled into the shareable report verbatim.
+        out = self._run(r"""
+const J = CyberBuddyJwt;
+const b = (o) => J.b64urlEncode(new TextEncoder().encode(JSON.stringify(o)));
+const token = b({alg:"HS256",typ:"JWT"}) + "." + b({
+  sub:"user-1", email:"a@b.c", password:"hunter2", password_hash:"$2y$abcdef",
+  clientSecret:"cs-123", api_key:"AKIA-123", "X-Access-Token":"at-999",
+  sessionid:"sess-1", role:"admin", iss:"https://issuer.example", aud:"api",
+  tokenType:"Bearer", monkey:"m", apikeyId:"k1"
+}) + "." + "AAAA";
+const md = J.buildMarkdown(J.parseToken(token), {});
+console.log(JSON.stringify({ md: md,
+  leaks: ["hunter2","$2y$abcdef","cs-123","AKIA-123","at-999","sess-1","user-1","a@b.c"]
+    .filter((s) => md.indexOf(s) !== -1),
+  keeps: ["admin","https://issuer.example","api","Bearer"]
+    .filter((s) => md.indexOf(s) === -1),
+  names: ["`monkey`","`apikeyId`","`tokenType`"].filter((s) => md.indexOf(s) !== -1) }));
+""")
+        self.assertEqual(out["leaks"], [])
+        # Claim names that merely *look* credential-shaped stay readable.
+        self.assertEqual(out["keeps"], [])
+        self.assertEqual(out["names"], ["`monkey`", "`apikeyId`", "`tokenType`"])
+
+    def test_auto_expected_algorithm_is_reported_not_silent(self):
+        # verifyToken() with no pin used the token header's alg and returned a
+        # bare valid:true; the UI's "Auto" option therefore looked like a policy.
+        out = self._run(r"""
+const J = CyberBuddyJwt;
+(async () => {
+  const t = await J.signToken({alg:"HS384"}, {a:1}, "s3cret");
+  const auto = await J.verifyToken(t.token, "s3cret", {});
+  const pinned = await J.verifyToken(t.token, "s3cret", {alg:"HS384"});
+  const wrong = await J.verifyToken(t.token, "s3cret", {alg:"HS256"});
+  console.log(JSON.stringify({auto: auto, pinned: pinned, wrong: wrong}));
+})();
+""")
+        self.assertTrue(out["auto"]["valid"])
+        self.assertEqual(out["auto"]["expectedAlg"], "HS384")
+        self.assertIn("header's HS384", out["auto"]["notice"])
+        self.assertNotIn("notice", out["pinned"])
+        self.assertFalse(out["wrong"]["valid"])
+        self.assertIn("Algorithm mismatch", out["wrong"]["error"])
+
+    def test_key_alg_mismatch_is_rejected_even_without_a_pin(self):
+        out = self._run(r"""
+const J = CyberBuddyJwt;
+const b = (o) => J.b64urlEncode(new TextEncoder().encode(JSON.stringify(o)));
+const token = b({alg:"HS256"}) + "." + b({a:1}) + "." + "AAAA";
+J.verifyToken(token, {kty:"RSA", n:"abc", e:"AQAB", alg:"RS256"}, {}).then((r) => {
+  console.log(JSON.stringify(r));
+});
+""")
+        self.assertFalse(out["valid"])
+        self.assertIn("RS256", out["error"])
+
+    def test_fractional_numeric_dates_are_rejected(self):
+        out = self._run(r"""
+const J = CyberBuddyJwt;
+const now = Math.floor(Date.now() / 1000);
+console.log(JSON.stringify({
+  whole: J.validateClaims({exp: now + 600}, {}),
+  fractional: J.validateClaims({exp: now + 600.5}, {}),
+  fractionalIat: J.validateClaims({iat: now + 0.25, exp: now + 600}, {})
+}));
+""")
+        self.assertTrue(out["whole"]["valid"])
+        self.assertFalse(out["fractional"]["valid"])
+        self.assertEqual(out["fractional"]["errors"][0]["code"], "exp")
+        self.assertIn("whole number", out["fractional"]["errors"][0]["message"])
+        self.assertFalse(out["fractionalIat"]["valid"])
+
+    def test_signature_length_that_cannot_match_the_alg_is_flagged(self):
+        out = self._run(r"""
+const J = CyberBuddyJwt;
+const b = (o) => J.b64urlEncode(new TextEncoder().encode(JSON.stringify(o)));
+const sig = (len) => J.b64urlEncode(new Uint8Array(len));
+const obs = (alg, len) => J.observations(J.parseToken(b({alg:alg}) + "." + b({x:1}) + "." + sig(len)))
+  .filter((o) => o.code === "sig-length");
+console.log(JSON.stringify({
+  hs256ok: obs("HS256", 32), hs256bad: obs("HS256", 31),
+  hs512bad: obs("HS512", 32), es256ok: obs("ES256", 64), es256der: obs("ES256", 70),
+  rs256any: obs("RS256", 256)
+}));
+""")
+        self.assertEqual(out["hs256ok"], [])
+        self.assertEqual(out["rs256any"], [])
+        self.assertEqual(out["es256ok"], [])
+        self.assertEqual(out["hs256bad"][0]["level"], "high")
+        self.assertEqual(out["hs512bad"][0]["level"], "high")
+        self.assertIn("not JWS-conformant", out["es256der"][0]["message"])
+
+    def test_secret_search_rejects_a_missing_signature_instead_of_crashing(self):
+        out = self._run(r"""
+const J = CyberBuddyJwt;
+J.searchHmacSecret({alg:"HS256", signingInput:"a.b", candidates:["x"]}).then(
+  () => console.log(JSON.stringify({rejected:false})),
+  (e) => console.log(JSON.stringify({rejected:true, message:e.message}))
+);
+""")
+        self.assertTrue(out["rejected"])
+        self.assertIn("signature", out["message"])
+
+    def test_page_says_what_auto_actually_does(self):
+        page = (ROOT / "tools" / "jwt" / "index.html").read_text(encoding="utf-8")
+        controller = (ROOT / "js" / "tool.jwt.js").read_text(encoding="utf-8")
+        self.assertIn("else the token's", page)
+        self.assertNotIn("Auto from compatible supplied key", page)
+        self.assertIn("res.notice", controller)
+
+
 class JwtVaptTests(unittest.TestCase):
     """VAPT Testing Suggestions & Test Payloads: the Analyze & Verify panel
     derives prioritized authorized-test vectors from the decoded token
@@ -6024,6 +7406,130 @@ class DnsEngineTests(unittest.TestCase):
         self.assertEqual(dnssec.deduction, 10)
         self.assertIn("evidence is incomplete", dnssec.detail)
 
+    STRONG = {
+        "A": ["203.0.113.10"],
+        "NS": ["ns1.example.com.", "ns2.example.com."],
+        "DS": ["12345 8 2 ABCDEF"],
+        "DNSKEY": ["flags=257 protocol=3 algorithm=13 keylen=64"],
+        "MX": ["10 mail.example.com."],
+        "TXT": ["v=spf1 -all"],
+        "DMARC": ["v=DMARC1; p=reject"],
+        "DKIM:default": ["v=DKIM1; k=rsa; p=MIGfMA0G"],
+        "CAA": ['0 issue "letsencrypt.org"'],
+    }
+
+    def _check(self, records, name):
+        return next(c for c in self._grade(records).checks if c.name == name)
+
+    def test_dkim_key_does_not_require_the_optional_version_tag(self):
+        # RFC 6376 3.6.1: v= is optional (default DKIM1) and may appear in any
+        # position, so all three shapes below are valid published keys.
+        for record in (
+            "v=DKIM1; k=rsa; p=MIGfMA0G",
+            "k=rsa; p=MIGfMA0G",
+            "k=rsa; p=MIGfMA0G; v=DKIM1",
+        ):
+            with self.subTest(record=record):
+                check = self._check(dict(self.STRONG, **{"DKIM:default": [record]}), "DKIM")
+                self.assertEqual(check.status, "ok")
+                self.assertEqual(check.deduction, 0)
+
+    def test_dkim_rejects_other_versions_and_missing_or_empty_keys(self):
+        for record in ("v=DKIM2; k=rsa; p=abc", "v=DKIM1; k=rsa", "v=DKIM1; p="):
+            with self.subTest(record=record):
+                check = self._check(dict(self.STRONG, **{"DKIM:default": [record]}), "DKIM")
+                self.assertEqual(check.status, "weak")
+                self.assertEqual(check.deduction, 5)
+
+    def test_revoked_dkim_selector_is_reported_as_revoked_not_absent(self):
+        check = self._check({"MX": ["10 mail.example.com."], "DKIM:default": ["v=DKIM1; p="]}, "DKIM")
+        self.assertEqual(check.status, "weak")
+        self.assertIn("revoked", check.detail)
+        self.assertNotIn("No DKIM key on common selectors", check.detail)
+        self.assertIn("default", check.evidence)
+
+    def test_dkim_stays_informational_without_email(self):
+        check = self._check({"A": ["203.0.113.10"], "MX": ["0 ."]}, "DKIM")
+        self.assertEqual(check.status, "info")
+        self.assertEqual(check.deduction, 0)
+
+    def test_grade_a_summary_only_claims_dnssec_when_it_measured_it(self):
+        signed = self._grade(self.STRONG)
+        self.assertEqual((signed.score, signed.grade), (100, "A"))
+        self.assertIn("zone is signed", signed.summary)
+
+        unsigned = dict(self.STRONG)
+        del unsigned["DS"], unsigned["DNSKEY"]
+        result = self._grade(unsigned)
+        # 90 is still an A: DNSSEC is only 10 of the 100 points.
+        self.assertEqual((result.score, result.grade), (90, "A"))
+        self.assertNotIn("zone is signed", result.summary)
+        self.assertIn("DNSSEC is not deployed", result.summary)
+
+    def test_spf_redirect_only_record_is_described_accurately(self):
+        # RFC 7208 6.1 forbids all= alongside redirect=, so "no all mechanism"
+        # is legal here and must not be described as a neutral result.
+        check = self._check(
+            {"MX": ["10 mail.example.com."], "TXT": ["v=spf1 redirect=_spf.example.com"]}, "SPF"
+        )
+        self.assertEqual(check.status, "weak")
+        self.assertEqual(check.deduction, 5)
+        self.assertIn("redirect=_spf.example.com", check.detail)
+        self.assertNotIn("neutral result", check.detail)
+
+    def test_spf_and_dmarc_require_a_whole_version_tag(self):
+        # v=spf10 / v=dmarc10 are not SPF/DMARC records (RFC 7208 4.5, RFC 7489 6.3).
+        spf = self._check(
+            {"MX": ["10 mail.example.com."], "TXT": ["v=spf10 -all"]}, "SPF"
+        )
+        self.assertEqual(spf.status, "missing")
+        dmarc = self._check(
+            {"MX": ["10 mail.example.com."], "DMARC": ["v=dmarc10; p=reject"]}, "DMARC"
+        )
+        self.assertEqual(dmarc.status, "missing")
+
+    def test_source_chip_names_the_resolver_only_when_a_relay_was_disclosed(self):
+        # The report head must say who answered. A local system resolver and the
+        # hosted DNS-over-HTTPS relay are labelled differently, never merged.
+        app = (ROOT / "js" / "app.js").read_text(encoding="utf-8")
+
+        def label(source):
+            node = shutil.which("node")
+            if not node:
+                self.skipTest("node not available")
+            script = (
+                "const document = { documentElement: { classList: { add() {} } } };\n"
+                "const window = { __cbEngine: {}, location: { origin: 'https://example.test', pathname: '/' }, addEventListener() {} };\n"
+                + app
+                + "\nconsole.log(JSON.stringify(sourceLabel({ _source: " + json.dumps(source) + " })));\n"
+            )
+            import tempfile
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+                fh.write(script)
+                path = fh.name
+            try:
+                proc = subprocess.run([node, path], cwd=str(ROOT), capture_output=True, text=True, timeout=30)
+            finally:
+                os.unlink(path)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return json.loads(proc.stdout.strip().splitlines()[-1])
+
+        # The relayed read names the third party that answered the queries.
+        self.assertEqual(label("dns-relay"), "public DNS (Google)")
+        self.assertEqual(label("python"), "python engine")
+        self.assertNotEqual(label("python"), label("dns-relay"))
+
+    def test_engine_and_browser_probe_the_same_dkim_selectors(self):
+        # The graders can only agree when they query the same selectors; a
+        # selector added to one port silently becomes a parity break.
+        import re
+        from dns_security import DKIM_SELECTORS
+        app = (ROOT / "js" / "app.js").read_text(encoding="utf-8")
+        start = app.index("const DNS_DKIM_SELECTORS = [")
+        block = app[start:app.index("];", start)]
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', block)), DKIM_SELECTORS)
+        self.assertEqual(len(DKIM_SELECTORS), len(set(DKIM_SELECTORS)))
+
     def test_single_ns_is_weak(self):
         result = self._grade({"A": ["203.0.113.10"], "NS": ["ns1.example.com."]})
         ns = next(c for c in result.checks if c.name == "Name servers")
@@ -6346,10 +7852,35 @@ class DnsParityTests(unittest.TestCase):
                 "TXT": ["v=spf1 -all", "v=spf1 ~all"],
                 "DMARC": ["v=DMARC1; p=reject", "v=DMARC1; p=quarantine"],
             },
+            # DKIM without the optional v= tag, and with v= in a later position.
+            {"MX": ["10 m.example.com."], "DKIM:default": ["k=rsa; p=MIGfMA0G"]},
+            {"MX": ["10 m.example.com."], "DKIM:google": ["k=rsa; p=MIGfMA0G; v=DKIM1"]},
+            # A revoked key must read as revoked, not as an absent record.
+            {"MX": ["10 m.example.com."], "DKIM:default": ["v=DKIM1; p="]},
+            # redirect=-only SPF (RFC 7208 6.1) and near-miss version tags.
+            {
+                "MX": ["10 m.example.com."],
+                "TXT": ["v=spf1 redirect=_spf.example.com"],
+                "DMARC": ["v=DMARC1; p=reject"],
+            },
+            {"MX": ["10 m.example.com."], "TXT": ["v=spf10 -all"], "DMARC": ["v=dmarc10; p=reject"]},
+            # A perfect posture minus DNSSEC still grades A; the summary must
+            # then not claim the zone is signed.
+            {
+                "A": ["203.0.113.10"],
+                "NS": ["ns1.example.com.", "ns2.example.com."],
+                "MX": ["10 mail.example.com."],
+                "TXT": ["v=spf1 -all"],
+                "DMARC": ["v=DMARC1; p=reject"],
+                "DKIM:default": ["v=DKIM1; p=abc"],
+                "CAA": ['0 issue "letsencrypt.org"'],
+            },
         ]
         expected = []
+        summaries = []
         for records in scenarios:
             result = grade_dns_from_records("example.com", records, {"A": "NOERROR"})
+            summaries.append(result.summary)
             expected.append({
                 check.name: (check.status, check.deduction)
                 for check in result.checks
@@ -6361,7 +7892,7 @@ class DnsParityTests(unittest.TestCase):
             + "\nconst scenarios = " + _json.dumps(scenarios) + ";\n"
             + "console.log(JSON.stringify(scenarios.map((records) => {"
             + " const r=gradeDnsFromRecords('example.com',records,{A:'NOERROR'},'browser');"
-            + " return Object.fromEntries(r.checks.map((c)=>[c.name,[c.status,c.deduction||0]]));"
+            + " return { summary: r.summary, checks: Object.fromEntries(r.checks.map((c)=>[c.name,[c.status,c.deduction||0]])) };"
             + "})));\n"
         )
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
@@ -6375,11 +7906,12 @@ class DnsParityTests(unittest.TestCase):
             os.unlink(path)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         actual = _json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual([row["summary"] for row in actual], summaries)
         normalized_expected = [
             {name: list(value) for name, value in checks.items()}
             for checks in expected
         ]
-        self.assertEqual(actual, normalized_expected)
+        self.assertEqual([row["checks"] for row in actual], normalized_expected)
 
     def test_browser_doh_filters_answer_types_and_walks_inherited_caa(self):
         node = shutil.which("node")
@@ -6416,6 +7948,55 @@ class DnsParityTests(unittest.TestCase):
         self.assertEqual(payload["records"]["CAA_SOURCE"], ["example.com"])
         self.assertEqual(payload["statuses"]["CAA@example.com"], "NOERROR")
 
+    def test_js_finding_wording_matches_python(self):
+        """Detail copy is part of the contract: the two graders must not drift
+        apart on how a finding is *explained* (this is how "no all mechanism"
+        survived in both ports while being wrong for redirect=)."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        import tempfile
+        import json as _json
+        from dns_security import grade_dns_from_records
+        records = {
+            "A": ["203.0.113.10"],
+            "NS": ["ns1.example.com.", "ns2.example.com."],
+            "DS": ["12345 8 2 ABCDEF"],
+            "DNSKEY": ["flags=257 protocol=3 algorithm=13 keylen=64"],
+            "MX": ["10 mail.example.com."],
+            "TXT": ["v=spf1 redirect=_spf.example.com"],
+            "DMARC": ["v=DMARC1; p=reject"],
+            "DKIM:default": ["k=rsa; p=MIGfMA0G; v=DKIM1", "v=DKIM1; p="],
+            "DKIM:google": ["v=DKIM1; p="],
+            "CAA": ['0 issue "letsencrypt.org"'],
+        }
+        py = grade_dns_from_records("example.com", records, {"A": "NOERROR"})
+        script = (
+            "const document = { documentElement: { classList: { add() {} } } };\n"
+            "const window = { __cbEngine: {}, location: { origin: 'https://example.test', pathname: '/' }, addEventListener() {} };\n"
+            + (ROOT / "js" / "app.js").read_text(encoding="utf-8")
+            + "\nconst r = gradeDnsFromRecords('example.com', " + _json.dumps(records)
+            + ", {A:'NOERROR'}, 'browser');\n"
+            + "console.log(JSON.stringify(r.checks.map((c) => [c.name, c.status, c.detail])));\n"
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(script)
+            path = fh.name
+        try:
+            proc = subprocess.run(
+                [node, path], cwd=str(ROOT), capture_output=True, text=True, timeout=30
+            )
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        js_checks = _json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(
+            js_checks,
+            [[c.name, c.status, c.detail] for c in py.checks],
+        )
+        # Guard the specific wording this test was written for.
+        self.assertIn("redirect=_spf.example.com", js_checks[4][2])
+
     def test_js_grader_refuses_to_score_incomplete_dns_evidence(self):
         node = shutil.which("node")
         if not node:
@@ -6443,6 +8024,42 @@ class DnsParityTests(unittest.TestCase):
         self.assertEqual(payload["risk"], "unknown")
         self.assertIn("NS", payload["error"])
         self.assertEqual(payload["checks"][0]["name"], "DNS queries")
+
+
+class DnsPageContractTests(unittest.TestCase):
+    """Tool 05 (DNS) UI/UX regressions found in the 2026-11-20 audit."""
+
+    def setUp(self) -> None:
+        self.page = (ROOT / "tools" / "dns" / "index.html").read_text(encoding="utf-8")
+        self.js = (ROOT / "js" / "tool.dns.js").read_text(encoding="utf-8")
+
+    def test_declining_or_denying_clears_the_exportable_report(self):
+        self.assertIn("function clearReport()", self.js)
+        start = self.js.index("const consent = await ensureDnsConsent(domain);")
+        denial = self.js[start:self.js.index('$("staticNotice").classList.remove("hidden");', start)]
+        self.assertIn("clearReport();", denial)
+        self.assertIn("cbLastData = null;", self.js)
+
+    def test_a_stale_session_consent_denial_is_honoured(self):
+        # Consent revoked in this tab must stop the scan even when
+        # ensureDnsConsent short-circuits on a cached answer.
+        self.assertIn("relayAllowed()", self.js)
+        self.assertIn("declined", self.js)
+
+    def test_a_failed_lookup_cannot_leave_the_previous_report_visible(self):
+        failure = self.js[self.js.index('if (!data || (data.error && !data.checks)'):]
+        self.assertIn("clearReport();", failure)
+        self.assertIn("server.py", failure)
+
+    def test_the_page_never_claims_a_resolver_it_did_not_use(self):
+        # The hosted path relays to Google Public DNS, the local path uses the
+        # system resolver; the metadata row is filled from the result, not a
+        # hard-coded string.
+        self.assertIn('$("mResolver").textContent = data.resolver || sourceLabel(data);', self.js)
+        self.assertIn("DNS-over-HTTPS (Google Public DNS)", self.page)
+
+    def test_missing_dkim_is_described_as_evidence_not_proof(self):
+        self.assertIn("not proof that no key exists", self.page)
 
 
 class DnsSiteTests(unittest.TestCase):
